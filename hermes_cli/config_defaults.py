@@ -33,6 +33,12 @@ DEFAULT_CONFIG = {
     # sessions (no live client) so accumulated agents don't pile up under memory
     # pressure. Reopening one re-resumes it from disk. 0/null disables.
     "max_live_sessions": 16,
+    # Global message timestamp opt-in. ``None`` preserves compatibility with
+    # legacy gateway.message_timestamps.enabled when the top-level setting is
+    # not explicitly chosen by the user.
+    "message_timestamps": {
+        "enabled": None,
+    },
     "agent": {
         "max_turns": 500,
         # Inactivity timeout for gateway agent execution (seconds).
