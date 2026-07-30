@@ -734,7 +734,10 @@ export function useGatewayBoot({
           isGatewayReauthRequired(err) || typeof (err as { wsCloseCode?: unknown } | null)?.wsCloseCode === 'number'
 
         if (reachedConnectPhase && !wsOpen && !gatewayRefusedHandshake) {
-          if (bootRetryAttempt >= BOOT_RETRY_ESCALATE_AFTER_FAILURES && !bootEscalated) {
+          // bootRetryAttempt counts retries already SCHEDULED, and scheduleBootRetry()
+          // below is what increments it — so the failure being handled right now is not
+          // in the count yet. Add it, or the overlay appears one dial late.
+          if (bootRetryAttempt + 1 >= BOOT_RETRY_ESCALATE_AFTER_FAILURES && !bootEscalated) {
             bootEscalated = true
             const message = err instanceof Error ? err.message : String(err)
             failDesktopBoot(message)
