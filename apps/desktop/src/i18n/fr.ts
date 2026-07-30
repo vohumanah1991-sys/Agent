@@ -133,6 +133,7 @@ export const fr: Translations = {
     errors: {
       elevenLabsNeedsKey: 'STT ElevenLabs nécessite ELEVENLABS_API_KEY.',
       elevenLabsRejectedKey: 'ElevenLabs a rejeté la clé API (401).',
+      diskFull: 'Le disque est plein. Libérez de l’espace disque, puis réessayez.',
       gatewayAuthFailed: "Échec de l'authentification du gateway — vérifiez API_SERVER_KEY.",
       methodNotAllowed:
         'Le backend du desktop a rejeté cette requête (405 Method Not Allowed). Essayez de redémarrer Hermes Desktop.',
@@ -202,7 +203,8 @@ export const fr: Translations = {
     unmuteHaptics: 'Réactiver les vibrations',
     openSettings: 'Ouvrir les paramètres',
     openStarmap: 'Ouvrir le graphe de mémoire',
-    openKeybinds: 'Raccourcis clavier',
+    enterHud: 'Mode HUD',
+    exitHud: 'Quitter le mode HUD',
     layoutEditor: 'Éditeur de disposition',
     layoutEditorTitle: 'Éditeur de disposition — clic avec ⌘ pour réinitialiser la disposition'
   },
@@ -362,7 +364,20 @@ export const fr: Translations = {
       disable: 'Désactiver',
       failed: 'échec',
       empty: 'Aucun plugin desktop installé pour le moment.',
-      kinds: { bundled: 'intégré', disk: 'sur le disque', runtime: "à l'exécution" }
+      kinds: { bundled: 'intégré', disk: 'sur le disque', runtime: "à l'exécution" },
+      agent: {
+        title: "Plugins de l'agent",
+        blurb:
+          "S'exécutent dans le backend Hermes : outils, skills, serveurs MCP, hooks et commandes slash. Les plugins portables sont des paquets Agent Plugins (skills et ensembles MCP compatibles avec d'autres agents). Les changements s'appliquent aux nouvelles sessions.",
+        empty: "Aucun plugin d'agent installé pour le moment.",
+        loadFailed: "Impossible de charger les plugins de l'agent",
+        portable: 'portable',
+        search: 'Rechercher des plugins…',
+        noMatches: 'Aucun plugin ne correspond à votre recherche.',
+        toggleFailed: (name: string) => `Impossible de modifier l’état de ${name}`,
+        updateBackendToManage: 'Mettez à jour le backend Hermes pour gérer ce plugin depuis le Desktop.',
+        sources: { bundled: 'intégré', user: 'utilisateur', git: 'git', project: 'projet', entrypoint: 'pip' }
+      }
     },
     notifications: {
       title: 'Notifications',
@@ -394,6 +409,10 @@ export const fr: Translations = {
         credits: {
           label: 'Alertes de crédits',
           description: "L'accès aux crédits est suspendu ou rétabli."
+        },
+        plugin: {
+          label: 'Notifications des plugins',
+          description: 'Un plugin desktop a envoyé une notification pendant que Hermes était en arrière-plan.'
         }
       },
       test: 'Envoyer une notification de test',
@@ -441,10 +460,18 @@ export const fr: Translations = {
       uiScaleTitle: "Échelle de l'interface",
       uiScaleDesc: (percent: number) =>
         `Redimensionne le texte et les contrôles dans toute l'application. Cmd/Ctrl avec +, - et 0 fonctionne aussi. Actuel : ${percent}%.`,
+      terminalFontTitle: 'Police du terminal',
+      terminalFontDesc:
+        'Choisissez une police installée pour les terminaux Desktop. Les Nerd Fonts affichent correctement Powerlevel10k et les icônes du shell ; laissez vide pour utiliser JetBrains Mono intégré.',
+      terminalFontPlaceholder: 'MesloLGS NF ou une pile de polices CSS',
+      terminalFontPreview: 'Aperçu des glyphes',
+      terminalFontReset: 'Utiliser la valeur par défaut',
       translucencyTitle: 'Translucidité de la fenêtre',
       translucencyDesc: 'Voir votre bureau à travers toute la fenêtre. macOS et Windows uniquement.',
       backdropTitle: 'Arrière-plan de la conversation',
       backdropDesc: "L'image de statue discrète derrière la conversation.",
+      reactionsTitle: 'Réactions aux messages',
+      reactionsDesc: 'Réactions emoji façon iMessage — réagissez aux messages, et Hermes peut réagir aux vôtres.',
       embedsTitle: 'Intégrations en ligne',
       embedsDesc:
         "Les aperçus enrichis se chargent depuis des sites tiers (YouTube, X, …). Demander affiche un espace réservé jusqu'à ce que vous autorisiez chacun ; Toujours les charge automatiquement ; Désactivé conserve les liens simples.",
@@ -972,6 +999,8 @@ export const fr: Translations = {
       sshHermesPathTitle: 'Chemin Hermes (facultatif)',
       sshHermesPathDesc: 'Chemin complet vers le binaire hermes distant. Vide = détection automatique.',
       sshHermesPathPlaceholder: 'détection automatique',
+      sshRemoteProfileTitle: 'Profil distant (facultatif)',
+      sshRemoteProfileDesc: "Nom du profil sur l'hôte distant. Vide = utiliser le nom du profil Desktop.",
       sshTestConnection: 'Tester SSH',
       sshConnect: 'Se connecter',
       sshButtonsHint: "Enregistrer s'applique au prochain lancement. Connecter se reconnecte immédiatement.",
@@ -1417,6 +1446,10 @@ export const fr: Translations = {
     goTo: 'Aller à',
     goToSession: 'Aller à la session',
     branches: 'Branches',
+    projects: 'Projets',
+    openFolder: 'Ouvrir un dossier en tant que projet…',
+    openFolderAt: path => `Ouvrir le dossier en tant que projet — ${path}`,
+    newSessionInProject: project => `Nouvelle session dans ${project}`,
     commands: 'Commandes',
     startInBranch: branch => `Nouvelle conversation dans ${branch}`,
     commandCenter: 'Centre de commandes',
@@ -1436,7 +1469,7 @@ export const fr: Translations = {
       installed: 'Installé',
       generatedTag: 'Généré',
       adoptFailed: "Impossible d'adopter cet animal.",
-      toggleFailed: "Impossible de basculer l'animal.",
+      toggleFailed: enabled => `Impossible d'${enabled ? 'activer' : 'désactiver'} l'animal.`,
       noneAvailable: "Aucun animal disponible — choisissez-en un ci-dessous pour l'installer."
     },
     generatePet: {
@@ -1653,8 +1686,7 @@ export const fr: Translations = {
     revoking: 'Révocation…',
     revokeAria: name => `Révoquer l'accès de ${name}`,
     revokeTitle: "Révoquer l'accès",
-    revokeDesc: name =>
-      `${name} perdra l'accès et ne sera plus reconnu à partir de son prochain message.`,
+    revokeDesc: name => `${name} perdra l'accès et ne sera plus reconnu à partir de son prochain message.`,
     approvedUser: name => `${name} approuvé`,
     approvedHint: 'Cet utilisateur sera reconnu automatiquement à partir de son prochain message.',
     revokedUser: name => `Accès de ${name} révoqué`,
@@ -1829,6 +1861,12 @@ export const fr: Translations = {
     search: 'Rechercher des profils...',
     loading: 'Chargement des profils...',
     newProfile: 'Nouveau profil',
+    importProfile: 'Importer un profil…',
+    exportProfile: 'Exporter le profil…',
+    imported: 'Profil importé',
+    exported: 'Profil exporté',
+    failedImport: "Échec de l'importation du profil",
+    failedExport: "Échec de l'exportation du profil",
     allProfiles: 'Tous les profils',
     showAllProfiles: 'Afficher tous les profils',
     switchToProfile: name => `Basculer vers ${name}`,
@@ -2119,6 +2157,7 @@ export const fr: Translations = {
     noWorkspace: 'Aucun espace de travail',
     projectEmpty: 'Aucune session pour le moment',
     noSessions: 'Aucune session pour le moment',
+    noFilterMatches: 'Aucune session ne correspond à ces filtres',
     projects: {
       sectionLabel: 'Projets',
       home: 'Accueil',
@@ -2146,6 +2185,11 @@ export const fr: Translations = {
       menuAddFolder: 'Ajouter un dossier',
       menuSetActive: 'Définir comme actif',
       menuDelete: 'Supprimer',
+      moveToProject: 'Déplacer vers un projet',
+      movedTo: name => `Déplacée vers ${name}`,
+      moveFailed: 'Impossible de déplacer la session',
+      moveNoFolder: "Ce projet n'a aucun dossier vers lequel effectuer le déplacement",
+      moveNoProjects: 'Aucun autre projet',
       reveal: 'Afficher dans le dossier',
       copyPath: 'Copier le chemin',
       removeFromSidebar: 'Masquer de la barre latérale',
@@ -2162,6 +2206,9 @@ export const fr: Translations = {
       baseBranchPlaceholder: 'Rechercher des branches…',
       baseBranchNone: 'Aucune branche trouvée',
       startWorkFailed: 'Impossible de créer le worktree',
+      worktreeProjectLabel: 'Projet',
+      worktreeProjectPlaceholder: 'Rechercher des projets…',
+      worktreeProjectNone: 'Aucun projet avec un dossier',
       convertBranch: 'Convertir une branche…',
       convertBranchTitle: 'Convertir une branche',
       convertBranchDesc: 'Ouvrez des branches vérifiées ou créez un worktree pour une branche libre.',
@@ -2170,6 +2217,7 @@ export const fr: Translations = {
       branchOpenExisting: 'ouverte',
       branchSwitchHome: "basculer l'accueil",
       branchCreateWorktree: 'nouveau worktree',
+      branchTrackRemote: 'suivre la branche distante',
       branchesLoading: 'Chargement des branches…',
       noBranches: 'Aucune branche trouvée',
       removeWorktree: 'Supprimer le worktree',
@@ -2208,6 +2256,7 @@ export const fr: Translations = {
       waitingForAnswer: 'En attente de votre réponse',
       finishedUnread: 'Terminée — non lue',
       backgroundRunning: 'Tâche en arrière-plan en cours',
+      draftSession: 'Brouillon — aucun message envoyé',
       handoffOrigin: platform => `Transférée depuis ${platform}`,
       ownedByProfile: profile => `Profil : ${profile}`,
       renamed: 'Renommée',
@@ -2227,6 +2276,10 @@ export const fr: Translations = {
       thisWeek: 'Plus tôt cette semaine',
       lastWeek: 'La semaine dernière',
       thisMonth: 'Plus tôt ce mois'
+    },
+    statusDivider: {
+      working: 'En cours',
+      done: 'Terminées'
     }
   },
 
@@ -2255,6 +2308,7 @@ export const fr: Translations = {
       'Ajustez ou continuez'
     ],
     startVoice: 'Démarrer la conversation vocale',
+    openDirective: 'Ouvrir',
     queueMessage: "Mettre le message en file d'attente",
     steer: "Diriger l'exécution en cours",
     stop: 'Arrêter',
@@ -2850,10 +2904,6 @@ export const fr: Translations = {
 
   preview: {
     tab: 'Aperçu',
-    closeTab: label => `Fermer ${label}`,
-    closeOthers: 'Fermer les autres',
-    closeToRight: 'Fermer à droite',
-    closeAll: 'Tout fermer',
     closePane: "Fermer le panneau d'aperçu",
     loading: "Chargement de l'aperçu",
     unavailable: 'Aperçu indisponible',
@@ -2952,16 +3002,11 @@ export const fr: Translations = {
     closeRunningBody:
       "Cette conversation est toujours en cours (ou en attente de votre saisie). Fermer l'onglet la masque — la session conserve sa progression et peut être rouverte depuis la barre latérale.",
     closeRunningConfirm: "Fermer l'onglet",
+    reload: 'Recharger',
     closeOthers: 'Fermer les autres',
     closeToRight: 'Fermer à droite',
     closeAll: 'Tout fermer',
     newSessionTab: 'Nouvel onglet de session',
-    split: dir => `Diviser ${dir}`,
-    move: dir => `Déplacer ${dir}`,
-    dirUp: 'en haut',
-    dirDown: 'en bas',
-    dirLeft: 'à gauche',
-    dirRight: 'à droite',
     pluginDisabled: pluginId => `Plugin « ${pluginId} » désactivé`,
     pluginDisabledBody: 'Réactivez-le dans Paramètres → Plugins pour faire revenir le panneau.',
     missingPane: paneId => `panneau manquant : ${paneId}`,
@@ -2989,7 +3034,8 @@ export const fr: Translations = {
     layoutNamePlaceholder: fallback => `Nom de la mise en page (${fallback})`,
     saveApply: 'Enregistrer et appliquer',
     notExpressible: "cet agencement s'entrelace (roue) — pas encore exprimable comme des divisions imbriquées",
-    zoneCount: count => `${count} zones`
+    zoneCount: count => `${count} zones`,
+    tabCount: count => `${count} onglet${count === 1 ? '' : 's'}`
   },
 
   assistant: {
@@ -3011,6 +3057,9 @@ export const fr: Translations = {
       refresh: 'Actualiser',
       moreActions: "Plus d'actions",
       branchNewChat: 'Créer une branche dans une nouvelle conversation',
+      react: 'Réagir',
+      filesChanged: count => (count === 1 ? '1 fichier modifié' : `${count} fichiers modifiés`),
+      reviewChanges: 'Examiner',
       dismissError: "Ignorer l'erreur",
       readAloudFailed: 'Échec de la lecture à voix haute',
       preparingAudio: "Préparation de l'audio…",
@@ -3325,7 +3374,7 @@ export const fr: Translations = {
     sidebar: {
       title: 'Barre latérale',
       description: 'Affiche la barre latérale mobile.',
-      toggle: 'Afficher/Masquer la barre latérale'
+      toggle: open => `${open ? 'Afficher' : 'Masquer'} la barre latérale`
     }
   }
 }
