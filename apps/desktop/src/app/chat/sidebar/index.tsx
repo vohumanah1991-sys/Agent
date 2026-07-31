@@ -106,6 +106,7 @@ import {
 } from '@/store/pull-requests'
 import { openRouteTile } from '@/store/route-tiles'
 import {
+  $connection,
   $cronSessions,
   $currentCwd,
   $gatewayState,
@@ -118,6 +119,7 @@ import {
   sessionPinId,
   setCurrentCwd
 } from '@/store/session'
+import { resolveSessionDateGroupProfile, sessionDateGroupScope } from '@/store/session-date-group-collapse'
 import { $sessionDotStateById, sessionStatusBucket } from '@/store/session-dot-state'
 import { $focusedStoredSessionId, $workingSessionIds, type SplitDir } from '@/store/session-states'
 import { $archivedSessions, loadArchivedSessions } from '@/store/sidebar-archive'
@@ -358,6 +360,7 @@ export function ChatSidebar({
   const profiles = useStore($profiles)
   const profileColors = useStore($profileColors)
   const profileScope = useStore($profileScope)
+  const connection = useStore($connection)
   // Only surface the profile switcher when more than one profile exists, so
   // single-profile users see the unchanged sidebar.
   const multiProfile = profiles.length > 1
@@ -365,6 +368,19 @@ export function ChatSidebar({
   // profile while scope is still ALL (persisted), the rail is hidden and they'd
   // otherwise be stuck in the grouped view with no way out.
   const showAllProfiles = multiProfile && profileScope === ALL_PROFILES
+
+  const recentsDateGroupScope = useMemo(
+    () =>
+      sessionDateGroupScope(
+        connection,
+        resolveSessionDateGroupProfile(connection, profileScope, {
+          allProfilesKey: ALL_PROFILES,
+          showAllProfiles
+        })
+      ),
+    [connection, profileScope, showAllProfiles]
+  )
+
   const agentOrderIds = useStore($sidebarSessionOrderIds)
   const agentOrderManual = useStore($sidebarSessionOrderManual)
   const workspaceOrderIds = useStore($sidebarWorkspaceOrderIds)
@@ -1558,6 +1574,7 @@ export function ChatSidebar({
                   // virtualized long list, which must keep its own scroller.
                   !recentsVirtualizes && COMPACT_FLAT
                 )}
+                dateGroupScope={recentsDateGroupScope}
                 dndSensors={dndSensors}
                 emptyState={
                   showSessionSkeletons ? (
