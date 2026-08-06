@@ -2889,6 +2889,9 @@ async function applyUpdates(opts = {}) {
         // bb/gui (or any non-main) install off-branch. Mirror the GUI
         // button's contract: append --branch <current> for non-main
         // checkouts, keep it bare for main so the card stays clean.
+        // --stay-on-branch (PR #80041) guarantees a desktop product update
+        // ends on main even when the checkout started on a feature branch —
+        // without it the update can strand the desktop on stale code.
         let command = 'hermes update'
 
         try {
@@ -2899,7 +2902,7 @@ async function applyUpdates(opts = {}) {
             const branch = await resolveHealedBranch(updateRoot, current)
 
             if (branch !== 'main') {
-              command = `hermes update --branch ${branch}`
+              command = `hermes update --branch ${branch} --stay-on-branch`
             }
           }
         } catch {
@@ -3427,20 +3430,17 @@ async function applyUpdatesPosixInApp(opts: any) {
     env.HERMES_DESKTOP_CHILD_PID = desktopChildPids.join(',')
   }
 
-  // Branch-pin so a non-main checkout doesn't get switched to main (and self-heal
-  // to main when the pinned branch no longer exists on origin).
-  let branchArgs = []
-
-  try {
-    const head = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: updateRoot })
-    const current = (head.stdout || '').trim()
-
-    if (head.code === 0 && current && current !== 'HEAD') {
-      branchArgs = ['--branch', await resolveHealedBranch(updateRoot, current)]
-    }
-  } catch {
-    // best effort
-  }
+  // Track the configured update branch (default main) and stay on it after the
+  // update. Historical behavior pinned --branch to whatever branch the checkout
+  // was on, which stranded desktop users whose checkout sat on a feature branch:
+  // `hermes update` refreshed main, switched BACK to the feature branch, and the
+  // post-update `hermes desktop --build-only` rebuild then packaged the stale
+  // feature-branch code — the desktop never moved past the old version while the
+  // CLI claimed "already up to date". A product update must end on the tracked
+  // branch, so always pass the tracked branch explicitly and --stay-on-branch.
+  const { branch: configuredBranch } = readDesktopUpdateConfig()
+  const branch = await resolveHealedBranch(updateRoot, configuredBranch || DEFAULT_UPDATE_BRANCH)
+  const branchArgs = ['--branch', branch, '--stay-on-branch']
 
   emitUpdateProgress({ stage: 'update', message: 'Updating Hermes (git + dependencies)…', percent: 10 })
 
