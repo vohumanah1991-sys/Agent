@@ -1166,6 +1166,37 @@ def test_resolve_hermes_argv_avoids_current_venv_shell_shim(monkeypatch, tmp_pat
     assert kb._resolve_hermes_argv() == [str(python), "-P", "-m", "hermes_cli.main"]
 
 
+@pytest.mark.parametrize("suffix", [".cmd", ".bat"])
+def test_resolve_hermes_argv_uses_module_form_for_windows_batch_shims(
+    monkeypatch, tmp_path, suffix,
+):
+    shim = tmp_path / f"hermes{suffix}"
+    shim.touch()
+    monkeypatch.setattr(kb, "_IS_WINDOWS", True)
+    monkeypatch.setenv("HERMES_BIN", str(shim))
+
+    assert kb._resolve_hermes_argv() == [
+        sys.executable, "-P", "-m", "hermes_cli.main",
+    ]
+
+
+def test_resolve_hermes_argv_preserves_explicit_path_outside_current_bin(
+    monkeypatch, tmp_path,
+):
+    current_bin = tmp_path / "current" / "bin"
+    current_bin.mkdir(parents=True)
+    python = current_bin / "python3"
+    python.touch()
+    external_bin = tmp_path / "external" / "bin"
+    external_bin.mkdir(parents=True)
+    shim = external_bin / "hermes"
+    shim.touch()
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.setenv("HERMES_BIN", str(shim))
+
+    assert kb._resolve_hermes_argv() == [str(shim)]
+
+
 def test_resolve_hermes_argv_module_actually_runs():
     """The fallback module name must be importable + runnable.
 
