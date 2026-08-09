@@ -959,6 +959,7 @@ def _update_via_zip(args):
         _m().sys.exit(1)
 
     node_failures = _update_node_dependencies()
+    _m()._refresh_tui_cached_bundle_after_update(_m().PROJECT_ROOT / "ui-tui")
     _m()._build_web_ui(_m().PROJECT_ROOT / "web")
 
     # Sync skills
@@ -4438,6 +4439,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             print("    https://hermes-agent.nousresearch.com")
 
         node_failures = _update_node_dependencies()
+        _m()._refresh_tui_cached_bundle_after_update(_m().PROJECT_ROOT / "ui-tui")
         _m()._build_web_ui(_m().PROJECT_ROOT / "web")
 
         # Rebuild the desktop app if the source tree changed since the last
