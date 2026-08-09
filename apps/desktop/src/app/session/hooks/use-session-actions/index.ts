@@ -116,6 +116,15 @@ interface SessionActionsOptions {
   ) => ClientSessionState
 }
 
+export interface BranchLoadedSessionOptions {
+  busy: boolean
+  cwd?: string
+  messageId?: string
+  messages: ChatMessage[]
+  runtimeId: null | string
+  storedSessionId: null | string
+}
+
 // Stored ids created in THIS renderer run. A brand-new session lives only in the
 // gateway's in-memory map until its first turn persists a state.db row — so if a
 // respawning/flapping backend drops it, both resume RPC and the REST transcript
@@ -1275,30 +1284,29 @@ export function useSessionActions({
     [copy, creatingSessionRef, ensureSessionState, requestGateway, updateSessionState]
   )
 
-  // Branch the open chat — optionally from a specific message — off its live transcript.
-  const branchCurrentSession = useCallback(
-    async (messageId?: string): Promise<boolean> => {
-      if (!activeSessionIdRef.current) {
+  // Branch a session whose live transcript is already loaded in this renderer.
+  // Both the main chat and session tiles use this path so a clicked message id
+  // is resolved against the exact message array that rendered the action bar.
+  const branchLoadedSession = useCallback(
+    async ({ busy, cwd, messageId, messages, runtimeId, storedSessionId }: BranchLoadedSessionOptions) => {
+      if (!runtimeId) {
         notify({ kind: 'warning', title: copy.nothingToBranch, message: copy.branchNeedsChat })
 
         return false
       }
 
-      if (busyRef.current) {
+      if (busy) {
         notify({ kind: 'warning', title: copy.sessionBusy, message: copy.branchStopCurrent })
 
         return false
       }
 
-      const messages = $messages.get()
-
       const at = messageId
         ? messages.findIndex(message => message.id === messageId)
         : messages.findLastIndex(message => message.role === 'assistant' || message.role === 'user')
 
-      const start = 0
       const end = at >= 0 ? at + 1 : messages.length
-      const branchMessages = toBranchMessages(messages.slice(start, end))
+      const branchMessages = toBranchMessages(messages.slice(0, end))
 
       if (!branchMessages.length) {
         notify({ kind: 'warning', title: copy.nothingToBranch, message: copy.branchNoText })
@@ -1308,20 +1316,28 @@ export function useSessionActions({
 
       clearNotifications()
 
-      // The open chat's owning profile, NOT the picker's / launch profile —
-      // /profile only retargets new chats, so a branch of an existing thread
-      // must stay on that thread's backend (cache hit for an open session).
-      const profile = await resolveSessionProfile(selectedStoredSessionIdRef.current)
+      // The parent session's owning profile, not the currently selected launch
+      // profile. This is shared with the primary chat to keep tile forks from
+      // crossing profile databases in app-global remote mode.
+      const profile = await resolveSessionProfile(storedSessionId)
 
-      return forkBranch(
-        branchMessages,
-        activeSessionIdRef.current,
-        selectedStoredSessionIdRef.current,
-        $currentCwd.get().trim(),
-        profile
-      )
+      return forkBranch(branchMessages, runtimeId, storedSessionId, cwd?.trim(), profile)
     },
-    [activeSessionIdRef, busyRef, copy, forkBranch, selectedStoredSessionIdRef]
+    [copy, forkBranch]
+  )
+
+  // Branch the open chat — optionally from a specific message — off its live transcript.
+  const branchCurrentSession = useCallback(
+    (messageId?: string): Promise<boolean> =>
+      branchLoadedSession({
+        busy: busyRef.current,
+        cwd: $currentCwd.get(),
+        messageId,
+        messages: $messages.get(),
+        runtimeId: activeSessionIdRef.current,
+        storedSessionId: selectedStoredSessionIdRef.current
+      }),
+    [activeSessionIdRef, branchLoadedSession, busyRef, selectedStoredSessionIdRef]
   )
 
   // Branch any listed session, not just the open one. Reads the target's stored
@@ -1515,6 +1531,7 @@ export function useSessionActions({
   return {
     archiveSession,
     branchCurrentSession,
+    branchLoadedSession,
     branchStoredSession,
     closeSettings,
     createBackendSessionForSend,
