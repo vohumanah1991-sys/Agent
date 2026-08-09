@@ -669,7 +669,7 @@ class TestUserInstalledProviderCli:
             "def register(ctx):\n"
             "    ctx.register_memory_provider(MyProvider())\n"
         )
-        (plugin_dir / "config.py").write_text("STATUS = 'ok'\n")
+        (plugin_dir / "config.py").write_text("STATUS = 'ok'\n", encoding="utf-8")
         (plugin_dir / "cli.py").write_text(
             "from . import config\n"
             "def register_cli(subparser):\n"
