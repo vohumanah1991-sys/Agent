@@ -1,7 +1,12 @@
 import { normalize } from '@/lib/text'
 
 const VALID_LANGUAGE_RE = /^[a-z0-9][a-z0-9+#-]*$/i
-const NON_CODE_FENCE_LANGUAGES = new Set(['md', 'markdown'])
+// 8/10: md/markdown fences are also rendered as code blocks (explicit tag = code
+// container; matches XpycT's repro matrix and mainstream AI chat UI conventions —
+// content inside fences stays raw, never rich-rendered). No language is exempted
+// from the prose heuristic anymore; prose detection only keeps info-string
+// features (list markers / URLs / info tails).
+const NON_CODE_FENCE_LANGUAGES = new Set<string>()
 
 const COMMON_CODE_LANGUAGES = new Set([
   'bash',
@@ -325,6 +330,15 @@ export function isLikelyProseCodeBlock(language: string | undefined, code: strin
 
   if (NON_CODE_FENCE_LANGUAGES.has(cleanLanguage)) {
     return signals.proseLines >= 3 && signals.codeSignals === 0
+  }
+
+  // 8/10: any explicit, valid language tag is respected and rendered as code
+  // (covers gdscript/zsh and other non-COMMON languages). sanitizeLanguageTag
+  // returning non-empty means VALID_LANGUAGE_RE matched; bare fences ('') also
+  // pass through here so untagged blocks render normally. Only invalid/unknown
+  // tags fall through to the prose heuristic below.
+  if (cleanLanguage !== '' && VALID_LANGUAGE_RE.test(cleanLanguage)) {
+    return false
   }
 
   return !COMMON_CODE_LANGUAGES.has(cleanLanguage) && cleanLanguage !== '' && signals.proseLines >= 2 && signals.codeSignals <= 1
