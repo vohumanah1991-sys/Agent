@@ -27,16 +27,25 @@ def db(tmp_path):
 
 
 @pytest.mark.requires_wal
-def test_read_conn_is_per_thread(db):
+def test_read_pool_leases_distinct_connections_to_concurrent_readers(db):
     conns = {}
+    ready = threading.Barrier(3)
+    release = threading.Event()
 
     def grab(key):
-        conns[key] = db._get_read_conn()
+        with db._read_ctx() as conn:
+            conns[key] = conn
+            ready.wait(timeout=5.0)
+            release.wait(timeout=5.0)
 
     t1 = threading.Thread(target=grab, args=(1,))
     t2 = threading.Thread(target=grab, args=(2,))
-    t1.start(); t2.start(); t1.join(); t2.join()
-    assert conns[1] is not None and conns[2] is not None
+    t1.start(); t2.start()
+    ready.wait(timeout=5.0)
+    release.set()
+    t1.join(timeout=5.0); t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert conns[1] is not db._conn and conns[2] is not db._conn
     assert conns[1] is not conns[2]
 
 
@@ -53,6 +62,76 @@ def test_read_conn_reused_via_pool(db):
         assert first is not None
     with db._read_ctx() as second:
         assert second is first, "sequential readers must reuse the pooled conn"
+
+
+@pytest.mark.requires_wal
+def test_thread_churn_keeps_reader_pool_bounded_and_close_drains_it(db, monkeypatch):
+    """Short-lived reader threads cannot open descriptors without bound."""
+    import hermes_state
+
+    real_connect = hermes_state.sqlite3.connect
+    read_opens = 0
+    count_lock = threading.Lock()
+
+    def counting_connect(*args, **kwargs):
+        nonlocal read_opens
+        if args and isinstance(args[0], str) and "mode=ro" in args[0]:
+            with count_lock:
+                read_opens += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(hermes_state.sqlite3, "connect", counting_connect)
+    thread_count = hermes_state._READ_POOL_MAX * 4
+    start = threading.Barrier(thread_count)
+    failures = []
+
+    def read_once():
+        try:
+            start.wait(timeout=10.0)
+            assert db.get_session("s1")["id"] == "s1"
+        except BaseException as exc:  # pragma: no cover - reported below
+            failures.append(exc)
+
+    threads = [threading.Thread(target=read_once) for _ in range(thread_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert not failures
+    assert not any(thread.is_alive() for thread in threads)
+    assert read_opens <= hermes_state._READ_POOL_MAX
+    assert db._read_pool.qsize() <= hermes_state._READ_POOL_MAX
+
+    db.close()
+    assert db._read_pool.empty()
+
+
+@pytest.mark.requires_wal
+def test_busy_reader_pool_falls_back_to_the_locked_writer(db):
+    import hermes_state
+
+    ready = threading.Barrier(hermes_state._READ_POOL_MAX + 1)
+    release = threading.Event()
+
+    def hold_reader():
+        with db._read_ctx() as conn:
+            assert conn is not db._conn
+            ready.wait(timeout=5.0)
+            release.wait(timeout=5.0)
+
+    threads = [threading.Thread(target=hold_reader) for _ in range(hermes_state._READ_POOL_MAX)]
+    for thread in threads:
+        thread.start()
+    ready.wait(timeout=5.0)
+    try:
+        with db._read_ctx() as conn:
+            assert conn is db._conn
+            assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=5.0)
+    assert not any(thread.is_alive() for thread in threads)
 
 
 @pytest.mark.requires_wal
