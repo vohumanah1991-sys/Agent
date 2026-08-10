@@ -764,11 +764,36 @@ class TestSyncTurn:
         assert item["metadata"]["message_count"] == "2"
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", content[0][0]["timestamp"])
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", item["metadata"]["retained_at"])
-        # The retain payload must ship an explicit event date in the local
-        # timezone. Without it the server falls back to utcnow(), the
-        # extraction LLM renders a bare UTC wall-clock time, and recall
-        # misreads it as local time (e.g. "03:09" UTC read as 03:09 local).
-        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", item["event_date"])
+        # hindsight-client maps this public field to the server's Event Date.
+        # Without it the server falls back to utcnow(), the extraction LLM
+        # renders a bare UTC wall-clock time, and recall misreads it as local.
+        assert re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}",
+            item["timestamp"],
+        )
+
+    @pytest.mark.asyncio
+    async def test_retain_timestamp_survives_hindsight_client_serialization(self, provider):
+        """The pinned client must preserve the timestamp in its HTTP model."""
+        from hindsight_client import Hindsight
+
+        item = provider._build_retain_kwargs("hello")
+        item.pop("bank_id", None)
+        item.pop("retain_async", None)
+
+        client = Hindsight(base_url="http://localhost:9999", api_key="test-key")
+        client._memory_api.retain_memories = AsyncMock(
+            return_value=SimpleNamespace(ok=True)
+        )
+        try:
+            await client.aretain_batch(bank_id="test-bank", items=[item])
+            call = client._memory_api.retain_memories.await_args
+            assert call is not None
+            request = call.args[1]
+            serialized_item = request.to_dict()["items"][0]
+            assert serialized_item["timestamp"] == item["timestamp"]
+        finally:
+            await client.aclose()
 
 
     def test_resume_creates_new_document(self, tmp_path, monkeypatch):

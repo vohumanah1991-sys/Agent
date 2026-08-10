@@ -1842,11 +1842,12 @@ class HindsightMemoryProvider(MemoryProvider):
             "bank_id": self._bank_id,
             "content": content,
             "metadata": metadata or self._build_metadata(message_count=1, turn_index=self._turn_index),
-            # Ship the event date in the user's local timezone so the server
-            # does not fall back to utcnow() as the Event Date. Without this,
-            # fact extraction renders UTC wall-clock times ("03:09") that get
-            # misread as local time. astimezone() picks up the host TZ.
-            "event_date": datetime.now().astimezone().isoformat(timespec="seconds"),
+            # Ship the event date through hindsight-client's public `timestamp`
+            # field so the server does not fall back to utcnow() as the Event
+            # Date. Without it, fact extraction renders UTC wall-clock times
+            # ("03:09") that get misread as local time. astimezone() picks up
+            # the host TZ.
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         if context is not None:
             kwargs["context"] = context
