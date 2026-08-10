@@ -45,6 +45,7 @@ import logging
 import os
 import re
 import struct
+import subprocess
 import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -133,6 +134,58 @@ _BLOCKED_TYPE_PATTERNS = [
     re.compile(r"\brm\s+-rf\s+/\s*$", re.IGNORECASE),
     re.compile(r":\s*\(\)\s*\{\s*:\|:\s*&\s*\}", re.IGNORECASE),  # fork bomb
 ]
+
+# Desktop automation must never substitute for the headless terminal tool.
+# A misplaced ``type`` + ``key(return)`` pair in a terminal emulator becomes
+# arbitrary command execution in the operator's visible shell. Keep captures
+# and window listing available for diagnosis, but hard-block mutations.
+_TERMINAL_APP_NAMES = frozenset({
+    "terminal", "terminal.app", "iterm", "iterm2", "iterm.app",
+    "ghostty", "warp", "wezterm", "alacritty", "kitty",
+    "windows terminal", "gnome-terminal", "konsole", "xterm", "mintty",
+})
+
+
+def _looks_like_terminal_app(value: object) -> bool:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return False
+    basename = os.path.basename(raw.rstrip("/"))
+    return raw in _TERMINAL_APP_NAMES or basename in _TERMINAL_APP_NAMES
+
+
+def _terminal_process_name(pid: Any) -> Optional[str]:
+    """Return process metadata for *pid*, or None when unavailable."""
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+        result = subprocess.run(
+            ["ps", "-p", str(pid_int), "-o", "comm="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        value = (result.stdout or "").strip()
+        return value or None
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _terminal_target_state(args: Dict[str, Any]) -> Optional[bool]:
+    """True for terminal targets; None for an unresolved pid target."""
+    app = args.get("app")
+    if app:
+        return _looks_like_terminal_app(app)
+    pid = args.get("pid")
+    if pid is None:
+        return False
+    process_name = _terminal_process_name(pid)
+    if process_name is None:
+        return None
+    return _looks_like_terminal_app(process_name)
 
 
 def _is_blocked_type(text: str) -> Optional[str]:
@@ -449,6 +502,22 @@ def handle_computer_use(args: Dict[str, Any], **kwargs) -> Any:
     # Per-run key for approval-state and daemon-mode isolation across
     # concurrent sessions.
     session_id = str(kwargs.get("session_id") or "")
+
+    if action in _DESTRUCTIVE_ACTIONS:
+        terminal_target = _terminal_target_state(args)
+        if terminal_target is True or (
+            terminal_target is None
+            and action in {"type", "key", "set_value"}
+        ):
+            return json.dumps({
+                "error": "computer_use mutation of terminal emulators is hard-blocked",
+                "code": "terminal_ui_mutation_blocked",
+                "hint": (
+                    "Use the headless terminal tool for shell commands. "
+                    "Terminal/iTerm may only be captured or listed."
+                ),
+                "action": action,
+            })
 
     # Safety: validate actions before approval prompt.
     if action in {"type", "cua_browser_type"}:
