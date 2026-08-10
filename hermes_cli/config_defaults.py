@@ -238,6 +238,12 @@ DEFAULT_CONFIG = {
         # default is 1800s) plus runtime slack.  Set to 0 to disable the
         # gate and restore pre-fix behaviour (always inject).
         "gateway_auto_continue_freshness": 3600,
+        # Continue restart-interrupted work automatically on interactive
+        # messaging platforms instead of merely acknowledging the restore and
+        # asking the user what to do next.  Existing installations retain the
+        # conservative acknowledgement behavior unless explicitly enabled.
+        # Non-interactive adapters already continue automatically regardless.
+        "gateway_auto_continue_interactive": False,
         # Max seconds the gateway waits for boot auto-resume turns to finish
         # before it releases the startup-restore inbound gate.  While startup
         # restore is in progress the gateway QUEUES every inbound message
