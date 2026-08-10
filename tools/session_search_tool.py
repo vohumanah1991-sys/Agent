@@ -845,7 +845,7 @@ def _discover(
     return json.dumps(_final_payload, ensure_ascii=False)
 
 
-def session_search(
+def _session_search_using_db(
     query: str = "",
     role_filter: str = None,
     limit: int = 3,
@@ -871,39 +871,6 @@ def session_search(
     ``@session:<profile>/<id>`` link). Scroll wins over read/discovery when an
     anchor is set — the agent has asked for a specific slice.
     """
-    if db is None:
-        try:
-            from hermes_state import SessionDB
-            db = SessionDB()
-        except Exception:
-            logging.debug("SessionDB unavailable for session_search", exc_info=True)
-            from hermes_state import format_session_db_unavailable
-            return tool_error(format_session_db_unavailable(), success=False)
-
-    # Normalise a raw `@session:<profile>/<id>` link value passed as session_id.
-    # Session ids never contain "/", so a slash unambiguously means profile/id —
-    # always strip the prefix off the id, and adopt the embedded profile only
-    # when one wasn't passed explicitly. Handles every permutation the model
-    # might send (full value as id, with or without a separate profile=).
-    if isinstance(session_id, str) and "/" in session_id:
-        emb_profile, _, emb_id = session_id.partition("/")
-        if emb_id:
-            session_id = emb_id
-            if emb_profile and (profile is None or not str(profile).strip()):
-                profile = emb_profile
-
-    # Cross-profile read: swap in the named profile's DB (read-only) for every
-    # shape below. The current-session-lineage guards no longer apply across
-    # profiles, but they key off ids that won't collide, so they stay inert.
-    if profile is not None and str(profile).strip():
-        try:
-            profile_db = _resolve_profile_db(profile)
-        except Exception as e:
-            return tool_error(f"profile '{profile}': {e}", success=False)
-        if profile_db is not None:
-            db = profile_db
-            current_session_id = None
-
     # Scroll shape takes precedence — explicit anchor beats any query.
     if (isinstance(session_id, str) and session_id.strip()) and around_message_id is not None:
         return _scroll(
@@ -968,6 +935,80 @@ def session_search(
         current_session_id=current_session_id,
         link_profile=profile,
     )
+
+
+def session_search(
+    query: str = "",
+    role_filter: str = None,
+    limit: int = 3,
+    db=None,
+    current_session_id: str = None,
+    session_id: str = None,
+    around_message_id: int = None,
+    window: int = 5,
+    sort: str = None,
+    profile: str = None,
+) -> str:
+    """Search sessions while closing only the database handles opened here.
+
+    Gateway agents normally pass their process-owned SessionDB. Direct registry
+    calls open a default handle instead, and profile-scoped reads replace it
+    with a separate read-only handle. SQLite connection context managers only
+    finish transactions; they do not close the file descriptors, so both
+    per-call handles must be closed on success, errors, and early returns.
+    """
+    owned_dbs = []
+    # Resolve an embedded ``@session:<profile>/<id>`` reference before opening
+    # a database. Otherwise the profile is discovered too late and the default
+    # handle is queried instead of the profile-specific read-only one.
+    if isinstance(session_id, str) and "/" in session_id:
+        emb_profile, _, emb_id = session_id.partition("/")
+        if emb_id:
+            session_id = emb_id
+            if emb_profile and (profile is None or not str(profile).strip()):
+                profile = emb_profile
+
+    if db is None:
+        try:
+            from hermes_state import SessionDB
+
+            db = SessionDB()
+            owned_dbs.append(db)
+        except Exception:
+            logging.debug("SessionDB unavailable for session_search", exc_info=True)
+            from hermes_state import format_session_db_unavailable
+            return tool_error(format_session_db_unavailable(), success=False)
+
+    try:
+        if profile is not None and str(profile).strip():
+            try:
+                profile_db = _resolve_profile_db(profile)
+            except Exception as e:
+                return tool_error(f"profile '{profile}': {e}", success=False)
+            if profile_db is not None:
+                if profile_db is not db:
+                    owned_dbs.append(profile_db)
+                db = profile_db
+                current_session_id = None
+
+        return _session_search_using_db(
+            query=query,
+            role_filter=role_filter,
+            limit=limit,
+            db=db,
+            current_session_id=current_session_id,
+            session_id=session_id,
+            around_message_id=around_message_id,
+            window=window,
+            sort=sort,
+            profile=profile,
+        )
+    finally:
+        for owned_db in reversed(owned_dbs):
+            try:
+                owned_db.close()
+            except Exception:
+                logging.debug("SessionDB close failed after session_search", exc_info=True)
 
 
 def check_session_search_requirements() -> bool:
