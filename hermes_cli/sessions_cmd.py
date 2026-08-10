@@ -991,7 +991,12 @@ def cmd_sessions(args, sessions_parser=None):
             print("No sessions found.")
             return
 
-        selected_id = _session_browse_picker(sessions)
+        try:
+            selected_id = _session_browse_picker(sessions)
+        except KeyboardInterrupt:
+            print("\nCancelled.")
+            return
+
         if not selected_id:
             print("Cancelled.")
             return
