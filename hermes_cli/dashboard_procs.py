@@ -210,6 +210,7 @@ def _kill_stale_dashboard_processes(
     pid_cgroup: dict[int, str | None] = {}
     pid_service: dict[int, str | None] = {}
     pid_cmdline: dict[int, list[str]] = {}
+    pid_session_token: dict[int, str] = {}
     if restart_managed and sys.platform != "win32":
         for pid in pids:
             cg_path = _m()._get_pid_cgroup_path(pid)
@@ -221,6 +222,9 @@ def _kill_stale_dashboard_processes(
                 cmdline = _m()._dashboard_cmdline_for_pid(pid)
                 if cmdline:
                     pid_cmdline[pid] = cmdline
+                session_token = _m()._dashboard_session_token_for_pid(pid)
+                if session_token:
+                    pid_session_token[pid] = session_token
 
     killed: list[int] = []
     failed: list[tuple[int, str]] = []
@@ -300,6 +304,7 @@ def _kill_stale_dashboard_processes(
         failed_restarts: list[tuple[str, str]] = []
         seen_services: set[str] = set()
         respawn_cmds: list[list[str]] = []
+        respawn_session_tokens: list[str | None] = []
         for pid in killed:
             svc_name = pid_service.get(pid)
             if svc_name:
@@ -313,6 +318,7 @@ def _kill_stale_dashboard_processes(
                     unrecovered.append(pid)
             elif pid in pid_cmdline:
                 respawn_cmds.append(pid_cmdline[pid])
+                respawn_session_tokens.append(pid_session_token.get(pid))
             else:
                 unrecovered.append(pid)
 
@@ -322,7 +328,10 @@ def _kill_stale_dashboard_processes(
             print(f"    ⚠ {svc}: {err}")
 
         if respawn_cmds:
-            failed_cmds = _m()._respawn_dashboard_processes(respawn_cmds)
+            failed_cmds = _m()._respawn_dashboard_processes(
+                respawn_cmds,
+                session_tokens=respawn_session_tokens,
+            )
             if failed_cmds:
                 unrecovered.extend(p for p in killed if pid_cmdline.get(p) in failed_cmds)
 
