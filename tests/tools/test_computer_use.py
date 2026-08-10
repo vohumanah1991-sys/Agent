@@ -172,6 +172,80 @@ class TestDispatch:
 # ---------------------------------------------------------------------------
 
 class TestSafetyGuards:
+    @pytest.mark.parametrize("action,payload", [
+        ("type", {"text": "python3 validate_cases.py"}),
+        ("key", {"keys": "return"}),
+        ("click", {"coordinate": [100, 100]}),
+        ("set_value", {"value": "unsafe"}),
+    ])
+    def test_terminal_ui_mutations_are_hard_blocked(
+        self, noop_backend, action, payload
+    ):
+        from tools.computer_use.tool import handle_computer_use
+
+        parsed = json.loads(handle_computer_use({
+            "action": action,
+            "app": "Terminal",
+            **payload,
+        }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    def test_iterm_pid_target_is_hard_blocked(self, noop_backend):
+        from tools.computer_use import tool as cu_tool
+
+        with patch.object(
+            cu_tool,
+            "_terminal_process_name",
+            return_value="/Applications/iTerm.app/Contents/MacOS/iTerm2",
+        ):
+            parsed = json.loads(cu_tool.handle_computer_use({
+                "action": "type",
+                "pid": 32647,
+                "text": "echo should-not-land",
+            }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    def test_unknown_pid_fails_closed_for_text_injection(self, noop_backend):
+        from tools.computer_use import tool as cu_tool
+
+        with patch.object(cu_tool, "_terminal_process_name", return_value=None):
+            parsed = json.loads(cu_tool.handle_computer_use({
+                "action": "key",
+                "pid": 999999,
+                "keys": "return",
+            }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    def test_terminal_capture_remains_available(self, noop_backend):
+        from tools.computer_use.tool import handle_computer_use
+
+        parsed = json.loads(handle_computer_use({
+            "action": "capture",
+            "app": "Terminal",
+            "mode": "ax",
+        }))
+
+        assert "error" not in parsed
+        assert any(call[0] == "capture" for call in noop_backend.calls)
+
+    def test_browser_typing_remains_available(self, noop_backend):
+        from tools.computer_use.tool import handle_computer_use
+
+        parsed = json.loads(handle_computer_use({
+            "action": "type",
+            "app": "Google Chrome",
+            "text": "browser text",
+        }))
+
+        assert "error" not in parsed
+        assert any(call[0] == "type" for call in noop_backend.calls)
+
     def test_blocked_type_patterns(self, noop_backend):
         from tools.computer_use.tool import handle_computer_use
         for text in (

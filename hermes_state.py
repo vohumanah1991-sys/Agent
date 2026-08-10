@@ -2468,6 +2468,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
     _FTS_MERGE_EVERY_N_WRITES = 1000
     _FTS_MERGE_MAX_PAGES_PER_INDEX = 500
     _FTS_MERGE_COMMANDS_PER_PASS = 4
+    # The gateway shares one SessionDB across many short-lived worker threads.
+    # A fixed pool preserves WAL's concurrent-reader benefit without retaining
+    # one SQLite descriptor for every arbitrary thread identity.
+    _READ_POOL_SIZE = 4
     # Session imports intentionally use a lower cap than exports: import holds
     # one BEGIN IMMEDIATE transaction, so bounded batches avoid starving live
     # gateway/CLI writers. The dashboard accepts one exported JSON/JSONL file
@@ -2517,20 +2521,16 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self.read_only = read_only
 
         self._lock = threading.Lock()
-        # Read-path split (WAL only): recall/browse queries run on per-thread
-        # read-only connections so they never queue behind writer flushes on
-        # self._lock. See _read_ctx().
-        self._read_local = threading.local()
-        # Strong set of all live read connections across all threads.  We
-        # hold a reference so short-lived reader threads' connections are
-        # not GC'd without close() — that would leak tracked fds in
-        # _live_connections.  close() drains this set.
-        self._read_conns: "set[sqlite3.Connection]" = set()
-        self._read_conns_lock = threading.Lock()
-        # Set when close() begins.  _get_read_conn checks this under the
-        # lock so a reader that finishes opening after the drain finds the
-        # shutdown in progress and closes its own connection immediately.
-        self._read_conns_closed = False
+        # Read-path split (WAL only): a small, exclusively leased pool lets
+        # concurrent recall/browse queries skip self._lock without retaining
+        # one read-only SQLite connection per arbitrary worker thread.
+        self._read_pool_cond = threading.Condition(threading.Lock())
+        self._read_pool_available: list[sqlite3.Connection] = []
+        self._read_pool_conns: "set[sqlite3.Connection]" = set()
+        self._read_pool_leased: "set[sqlite3.Connection]" = set()
+        self._read_pool_opening = 0
+        self._read_pool_failed = False
+        self._read_pool_closed = False
         self._wal_active = False
         self._write_count = 0
         # One-shot guard for the runtime FTS rebuild recovery on the write
@@ -2761,8 +2761,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
     # ── Read-path split ──
 
-    def _get_read_conn(self) -> Optional[sqlite3.Connection]:
-        """Per-thread read-only connection, or None when unavailable.
+    def _acquire_read_conn(self) -> Optional[sqlite3.Connection]:
+        """Lease a bounded read-only connection, or return ``None``.
 
         Only used under WAL: WAL readers see a consistent snapshot and never
         block on (or get blocked by) the writer, so recall/browse queries can
@@ -2776,16 +2776,24 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
         if not self._wal_active or self.read_only:
             return None
-        conn = getattr(self._read_local, "conn", None)
-        if conn is not None:
-            return conn
-        if getattr(self._read_local, "failed", False):
-            return None
+        with self._read_pool_cond:
+            if self._read_pool_closed or self._read_pool_failed:
+                return None
+            if self._read_pool_available:
+                conn = self._read_pool_available.pop()
+                self._read_pool_leased.add(conn)
+                return conn
+            if len(self._read_pool_conns) + self._read_pool_opening >= self._READ_POOL_SIZE:
+                # Do not wait: the legacy locked writer path remains a safe
+                # fallback when every reader is busy.
+                return None
+            self._read_pool_opening += 1
         try:
             conn = _connect_tracked_db(
                 f"file:{self.db_path}?mode=ro",
                 tracking_path=self.db_path,
                 uri=True,
+                check_same_thread=False,
                 timeout=5.0,
                 isolation_level=None,
             )
@@ -2797,36 +2805,64 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # registry, not the database file, so mode=ro is fine.
             if self._fts_cjk_loaded:
                 load_fts5_cjk_extension(conn)
-            with self._read_conns_lock:
-                if self._read_conns_closed:
-                    # close() already drained — don't register; close
-                    # immediately so no tracked fd leaks.
-                    conn.close()
-                    self._read_local.failed = True
-                    return None
-                self._read_conns.add(conn)
         except sqlite3.Error:
-            # Mark this thread failed so we don't retry the open on every
-            # query; the locked writer connection still serves reads.
-            self._read_local.failed = True
+            # A broken reader path falls back to the locked writer connection
+            # rather than retrying an open for every query.
+            with self._read_pool_cond:
+                self._read_pool_opening -= 1
+                self._read_pool_failed = True
+                self._read_pool_cond.notify_all()
             logger.debug("read-only connection open failed for %s", self.db_path, exc_info=True)
             return None
-        self._read_local.conn = conn
-        return conn
+        with self._read_pool_cond:
+            self._read_pool_opening -= 1
+            if self._read_pool_closed:
+                # close() waits for _read_pool_opening to reach zero before
+                # returning, so close this just-opened connection before
+                # notifying it that the opening has drained.
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._read_pool_cond.notify_all()
+                return None
+            else:
+                self._read_pool_conns.add(conn)
+                self._read_pool_leased.add(conn)
+                self._read_pool_cond.notify_all()
+                return conn
+
+    def _release_read_conn(self, conn: sqlite3.Connection) -> None:
+        """Return an exclusively leased reader to the pool or close it."""
+        close_conn = False
+        with self._read_pool_cond:
+            self._read_pool_leased.discard(conn)
+            if self._read_pool_closed:
+                self._read_pool_conns.discard(conn)
+                close_conn = True
+            else:
+                self._read_pool_available.append(conn)
+            self._read_pool_cond.notify_all()
+        if close_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     @contextmanager
     def _read_ctx(self):
         """Yield a connection for read-only statements.
 
-        WAL: a per-thread read-only connection with NO lock — recall queries
-        never convoy behind writer flushes (the gateway shares one SessionDB
-        across every agent, so this lock was a global choke point).
-        Non-WAL or read-conn failure: the shared writer connection under
-        self._lock, byte-for-byte the legacy behavior.
+        WAL: an exclusively leased pooled read-only connection avoids the
+        writer lock while capacity is available. Non-WAL, pool exhaustion, or
+        reader-open failure uses the shared writer under self._lock.
         """
-        conn = self._get_read_conn()
+        conn = self._acquire_read_conn()
         if conn is not None:
-            yield conn
+            try:
+                yield conn
+            finally:
+                self._release_read_conn(conn)
             return
         with self._lock:
             yield self._conn
@@ -3395,23 +3431,22 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # (instance, function), so this removes exactly our registration;
         # no-op when the writer never started.
         atexit.unregister(self._drain_token_queue_at_exit)
-        # Close all read-only connections across all threads.  Per-thread
-        # connections live in threading.local() and would otherwise be GC'd
-        # without calling close(), leaking tracked fds in _live_connections.
-        # The strong set holds references so short-lived reader threads'
-        # connections survive until close() drains them.  Setting the closed
-        # flag under the lock prevents a reader from registering a new
-        # connection after the drain.
-        with self._read_conns_lock:
-            self._read_conns_closed = True
-            read_conns = list(self._read_conns)
-            self._read_conns.clear()
+        # Stop new leases, close idle readers, then wait for in-flight leases
+        # to return. This makes close() deterministic without ever closing a
+        # SQLite connection while another thread is executing a read on it.
+        with self._read_pool_cond:
+            self._read_pool_closed = True
+            read_conns = list(self._read_pool_available)
+            self._read_pool_available.clear()
+            for conn in read_conns:
+                self._read_pool_conns.discard(conn)
+            while self._read_pool_leased or self._read_pool_opening:
+                self._read_pool_cond.wait()
         for conn in read_conns:
             try:
                 conn.close()
             except Exception:
                 pass
-        self._read_local.conn = None
         with self._lock:
             if self._conn:
                 if not self.read_only:
