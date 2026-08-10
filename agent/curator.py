@@ -52,6 +52,7 @@ class _ReviewRuntimeBinding(NamedTuple):
     explicit_api_key: Optional[str]
     explicit_base_url: Optional[str]
     request_overrides: Dict[str, Any]
+    fallback_chain: List[Dict[str, Any]]
 
 
 def _merge_request_overrides(
@@ -1772,6 +1773,10 @@ def _resolve_review_runtime(cfg: Dict[str, Any]) -> _ReviewRuntimeBinding:
     # 1. Canonical aux task slot
     _aux = cfg.get("auxiliary", {}) if isinstance(cfg.get("auxiliary"), dict) else {}
     _cur_task = _aux.get("curator", {}) if isinstance(_aux.get("curator"), dict) else {}
+    _fallback_chain = [
+        dict(entry) for entry in (_cur_task.get("fallback_chain") or [])
+        if isinstance(entry, dict) and entry.get("provider") and entry.get("model")
+    ]
     _task_provider = (_cur_task.get("provider") or "").strip() or None
     _task_model = (_cur_task.get("model") or "").strip() or None
     if _task_provider and _task_provider != "auto" and _task_model:
@@ -1781,6 +1786,7 @@ def _resolve_review_runtime(cfg: Dict[str, Any]) -> _ReviewRuntimeBinding:
             _strip_aux_credential(_cur_task.get("api_key")),
             _strip_aux_credential(_cur_task.get("base_url")),
             _merge_request_overrides({}, _cur_task.get("extra_body")),
+            _fallback_chain,
         )
 
     # 2. Legacy curator.auxiliary.{provider,model} (deprecated, pre-unification)
@@ -1799,10 +1805,13 @@ def _resolve_review_runtime(cfg: Dict[str, Any]) -> _ReviewRuntimeBinding:
             _strip_aux_credential(_legacy.get("api_key")),
             _strip_aux_credential(_legacy.get("base_url")),
             _merge_request_overrides({}, _legacy.get("extra_body")),
+            _fallback_chain,
         )
 
     # 3. Fall through to the main chat model
-    return _ReviewRuntimeBinding(_main_provider, _main_model, None, None, {})
+    return _ReviewRuntimeBinding(
+        _main_provider, _main_model, None, None, {}, _fallback_chain
+    )
 
 
 def _resolve_review_model(cfg: Dict[str, Any]) -> tuple[str, str]:
@@ -1874,11 +1883,13 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
     _acp_command = None
     _acp_args = None
     _model_name = ""
+    _fallback_chain: List[Dict[str, Any]] = []
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.runtime_provider import resolve_runtime_provider
         _cfg = load_config_readonly()
         _binding = _resolve_review_runtime(_cfg)
+        _fallback_chain = _binding.fallback_chain
         _provider, _model_name = _binding.provider, _binding.model
         _rp = resolve_runtime_provider(
             requested=_provider,
@@ -1922,6 +1933,7 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
             api_mode=_api_mode,
             credential_pool=_credential_pool,
             request_overrides=_request_overrides,
+            fallback_model=_fallback_chain or None,
             **_agent_kwargs,
             enabled_toolsets=["skills", "terminal"],
             # Umbrella-building over a large skill collection is worth a
