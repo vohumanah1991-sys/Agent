@@ -494,7 +494,12 @@ def test_frame_id_allowlist_survives_private_oopif(monkeypatch):
     monkeypatch.setattr(bt, "_eval_ssrf_guard_active", lambda task_id: True)
     monkeypatch.setattr(bt, "_current_page_private_url", lambda task_id: None)
 
-    dispatched = []
+    private_frame = _FakeFrame(
+        frame_id="oopif-private",
+        url=PRIVATE_URL,
+        origin="http://169.254.169.254",
+        session_id="child-session",
+    )
 
     class _AllowlistSupervisor(_FakeSupervisor):
         def __init__(self):
@@ -505,15 +510,9 @@ def test_frame_id_allowlist_survives_private_oopif(monkeypatch):
                         "url": "https://example.com/",
                         "origin": "https://example.com",
                     },
-                    "children": [
-                        {
-                            "frame_id": "oopif-private",
-                            "url": PRIVATE_URL,
-                            "origin": "http://169.254.169.254",
-                            "session_id": "child-session",
-                        }
-                    ],
-                }
+                    "children": [private_frame.to_dict()],
+                },
+                frames={"oopif-private": private_frame},
             )
             # Running loop stub so via_supervisor proceeds past the loop check.
             self._loop = type(
@@ -522,16 +521,20 @@ def test_frame_id_allowlist_survives_private_oopif(monkeypatch):
                 {"is_running": staticmethod(lambda: True)},
             )()
 
+        async def _cdp(self, method, params=None, *, session_id=None, timeout=10.0):
+            self.cdp_calls.append(
+                {"method": method, "params": params, "session_id": session_id}
+            )
+            return {"result": {"ok": True}}
+
     supervisor = _AllowlistSupervisor()
     monkeypatch.setattr(bs.SUPERVISOR_REGISTRY, "get", lambda task_id: supervisor)
 
     def fake_schedule(coro, loop):
-        dispatched.append(coro)
         class _Fut:
             def result(self, timeout=None):
-                return {"result": {"ok": True}}
-        # Close the coroutine to avoid "never awaited" warnings.
-        coro.close()
+                return asyncio.run(coro)
+
         return _Fut()
 
     monkeypatch.setattr(
@@ -548,7 +551,166 @@ def test_frame_id_allowlist_survives_private_oopif(monkeypatch):
     )
 
     assert result.get("success") is True
-    assert len(dispatched) == 1
+    assert result.get("session_id") == "child-session"
+    assert supervisor.cdp_calls == [
+        {"method": "Page.reload", "params": {}, "session_id": "child-session"}
+    ]
+
+
+def test_frame_id_revalidates_live_url_before_dispatch(monkeypatch):
+    """Public snapshot must not win if the live OOPIF navigates private before _cdp."""
+    import tools.browser_tool as bt
+    import tools.browser_supervisor as bs
+
+    monkeypatch.setattr(bt, "_eval_ssrf_guard_active", lambda task_id: True)
+    monkeypatch.setattr(bt, "_current_page_private_url", lambda task_id: None)
+    # Hermetic runner has no DNS; keep always-blocked IMDS URLs blocked via
+    # _is_always_blocked_url while treating ordinary public hosts as safe.
+    monkeypatch.setattr(bt, "_is_safe_url", lambda url: True)
+
+    public_frame = _FakeFrame(
+        frame_id="oopif-race",
+        url="https://example.com/widget",
+        origin="https://example.com",
+        session_id="child-session",
+    )
+    private_frame = _FakeFrame(
+        frame_id="oopif-race",
+        url=PRIVATE_URL,
+        origin="http://169.254.169.254",
+        session_id="child-session",  # same session — mirrors _on_frame_navigated
+    )
+
+    class _RaceSupervisor(_FakeSupervisor):
+        def __init__(self):
+            super().__init__(
+                frame_tree={
+                    "top": {
+                        "frame_id": "top-1",
+                        "url": "https://example.com/",
+                        "origin": "https://example.com",
+                    },
+                    "children": [public_frame.to_dict()],
+                },
+                frames={"oopif-race": public_frame},
+            )
+            self._loop = type(
+                "Loop",
+                (),
+                {"is_running": staticmethod(lambda: True)},
+            )()
+
+        async def _cdp(self, method, params=None, *, session_id=None, timeout=10.0):
+            self.cdp_calls.append(
+                {
+                    "method": method,
+                    "params": params,
+                    "session_id": session_id,
+                    "live_url": self._frames["oopif-race"].to_dict().get("url"),
+                }
+            )
+            return {"result": {"ok": True}}
+
+    supervisor = _RaceSupervisor()
+    monkeypatch.setattr(bs.SUPERVISOR_REGISTRY, "get", lambda task_id: supervisor)
+
+    def fake_schedule(coro, loop):
+        # Simulate Page.frameNavigated after the copied snapshot check and
+        # before the supervisor-loop dispatch body runs.
+        supervisor._frames["oopif-race"] = private_frame
+
+        class _Fut:
+            def result(self, timeout=None):
+                return asyncio.run(coro)
+
+        return _Fut()
+
+    monkeypatch.setattr(
+        "agent.async_utils.safe_schedule_threadsafe", fake_schedule
+    )
+
+    result = json.loads(
+        browser_cdp_tool.browser_cdp(
+            method="Runtime.evaluate",
+            params={"expression": "document.body.innerText"},
+            frame_id="oopif-race",
+            task_id="task-1",
+        )
+    )
+
+    assert "error" in result
+    assert PRIVATE_URL in result["error"]
+    assert "private or internal address" in result["error"]
+    assert supervisor.cdp_calls == []
+
+
+def test_frame_id_blocks_when_live_frame_missing_before_dispatch(monkeypatch):
+    """Fail closed if the selected frame disappears after the snapshot check."""
+    import tools.browser_tool as bt
+    import tools.browser_supervisor as bs
+
+    monkeypatch.setattr(bt, "_eval_ssrf_guard_active", lambda task_id: True)
+    monkeypatch.setattr(bt, "_current_page_private_url", lambda task_id: None)
+    monkeypatch.setattr(bt, "_is_safe_url", lambda url: True)
+
+    public_frame = _FakeFrame(
+        frame_id="oopif-gone",
+        url="https://example.com/widget",
+        origin="https://example.com",
+        session_id="child-session",
+    )
+
+    class _GoneSupervisor(_FakeSupervisor):
+        def __init__(self):
+            super().__init__(
+                frame_tree={
+                    "top": {
+                        "frame_id": "top-1",
+                        "url": "https://example.com/",
+                        "origin": "https://example.com",
+                    },
+                    "children": [public_frame.to_dict()],
+                },
+                frames={"oopif-gone": public_frame},
+            )
+            self._loop = type(
+                "Loop",
+                (),
+                {"is_running": staticmethod(lambda: True)},
+            )()
+
+        async def _cdp(self, method, params=None, *, session_id=None, timeout=10.0):
+            self.cdp_calls.append({"method": method, "session_id": session_id})
+            return {"result": {"ok": True}}
+
+    supervisor = _GoneSupervisor()
+    monkeypatch.setattr(bs.SUPERVISOR_REGISTRY, "get", lambda task_id: supervisor)
+
+    def fake_schedule(coro, loop):
+        supervisor._frames.pop("oopif-gone", None)
+
+        class _Fut:
+            def result(self, timeout=None):
+                return asyncio.run(coro)
+
+        return _Fut()
+
+    monkeypatch.setattr(
+        "agent.async_utils.safe_schedule_threadsafe", fake_schedule
+    )
+
+    result = json.loads(
+        browser_cdp_tool.browser_cdp(
+            method="Runtime.evaluate",
+            params={"expression": "1+1"},
+            frame_id="oopif-gone",
+            task_id="task-1",
+        )
+    )
+
+    assert "error" in result
+    assert "missing or transitioning" in result["error"]
+    assert supervisor.cdp_calls == []
 
 
 def test_frame_id_blocks_oopif_with_empty_url_and_origin(monkeypatch):

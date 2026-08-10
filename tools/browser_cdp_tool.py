@@ -137,6 +137,14 @@ def _private_address_from_candidates(*candidates: Any) -> Optional[str]:
     return None
 
 
+class _BrowserCdpFrameGuardBlocked(Exception):
+    """Carry a ready-to-return tool_error JSON across the supervisor loop."""
+
+    def __init__(self, error_json: str):
+        self.error_json = error_json
+        super().__init__(error_json)
+
+
 def _browser_cdp_selected_frame_private_guard(
     *,
     task_id: str,
@@ -183,6 +191,21 @@ def _browser_cdp_selected_frame_private_guard(
             exc,
         )
     return None
+
+
+def _live_selected_frame_info(supervisor: Any, frame_id: str) -> Optional[Dict[str, Any]]:
+    """Return the live frame dict from supervisor ``_frames`` under the lock.
+
+    ``_on_frame_navigated`` updates URL/origin in place while preserving the
+    child ``cdp_session_id``. Copied snapshot()/to_dict() views can therefore
+    go stale between the pre-schedule check and ``_cdp``; the live map is the
+    dispatch-time source of truth.
+    """
+    with supervisor._state_lock:  # type: ignore[attr-defined]
+        raw = supervisor._frames.get(frame_id)  # type: ignore[attr-defined]
+        if raw is None:
+            return None
+        return raw.to_dict()
 
 
 def _browser_cdp_private_guard(
@@ -431,12 +454,47 @@ def _browser_cdp_via_supervisor(
         )
 
     async def _do_cdp():
-        return await supervisor._cdp(  # type: ignore[attr-defined]
+        # Re-resolve on the supervisor loop immediately before _cdp().
+        # Page.frameNavigated can replace URL/origin on the same child
+        # session after the copied snapshot check above; dispatch must see
+        # the live address (or fail closed if the frame is gone / metadata-
+        # less / private).
+        live_info = _live_selected_frame_info(supervisor, frame_id)
+        if live_info is None:
+            raise _BrowserCdpFrameGuardBlocked(
+                tool_error(
+                    "Blocked: selected frame is missing or transitioning; "
+                    f"raw CDP method {method!r} could expose private page "
+                    "content or state. Retry after browser_snapshot.",
+                    method=method,
+                    cdp_docs=CDP_DOCS_URL,
+                )
+            )
+        live_blocked = _browser_cdp_selected_frame_private_guard(
+            task_id=task_id,
+            method=method,
+            frame_info=live_info,
+        )
+        if live_blocked:
+            raise _BrowserCdpFrameGuardBlocked(live_blocked)
+        live_sid = live_info.get("session_id")
+        if not live_sid:
+            raise _BrowserCdpFrameGuardBlocked(
+                tool_error(
+                    f"frame_id {frame_id!r} is not an out-of-process iframe "
+                    f"(no dedicated CDP session). For same-origin iframes, use "
+                    f"`browser_cdp(method='Runtime.evaluate', params={{'expression': "
+                    f"\"document.querySelector('iframe').contentDocument.title\"}})` "
+                    f"at the top-level page instead."
+                )
+            )
+        result_msg = await supervisor._cdp(  # type: ignore[attr-defined]
             method,
             params or {},
-            session_id=child_sid,
+            session_id=live_sid,
             timeout=timeout,
         )
+        return result_msg, live_sid
 
     try:
         from agent.async_utils import safe_schedule_threadsafe
@@ -446,7 +504,9 @@ def _browser_cdp_via_supervisor(
                 "CDP call via supervisor failed: loop unavailable",
                 cdp_docs=CDP_DOCS_URL,
             )
-        result_msg = fut.result(timeout=timeout + 2)
+        result_msg, dispatched_sid = fut.result(timeout=timeout + 2)
+    except _BrowserCdpFrameGuardBlocked as blocked:
+        return blocked.error_json
     except Exception as exc:
         return tool_error(
             f"CDP call via supervisor failed: {type(exc).__name__}: {exc}",
@@ -457,7 +517,7 @@ def _browser_cdp_via_supervisor(
         "success": True,
         "method": method,
         "frame_id": frame_id,
-        "session_id": child_sid,
+        "session_id": dispatched_sid,
         "result": result_msg.get("result", {}),
     }
     return json.dumps(payload, ensure_ascii=False)
