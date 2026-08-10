@@ -1,11 +1,12 @@
-"""Tests for the SessionDB read-path split (per-thread read-only connections).
+"""Tests for the SessionDB read-path split (bounded read-only connections).
 
 The gateway shares ONE SessionDB across every agent, so recall/browse reads
 used to queue behind writer flushes on self._lock — a measured production
 convoy (a 0.2s FTS query stretched to 112s while 6-8 concurrent turns
-flushed tool results). These tests pin the new contract: reads run on a
-per-thread read-only connection under WAL, never touch self._lock, and fall
-back to the legacy locked path when WAL or the read connection is missing.
+flushed tool results). These tests pin the new contract: reads lease a
+bounded read-only connection under WAL, never touch self._lock while a lease
+is available, and fall back to the legacy locked path when WAL or the reader
+pool is unavailable.
 """
 
 import threading
@@ -26,21 +27,79 @@ def db(tmp_path):
 
 
 @pytest.mark.requires_wal
-def test_read_conn_is_per_thread(db):
+def test_read_pool_leases_distinct_connections_to_concurrent_readers(db):
     conns = {}
+    ready = threading.Barrier(3)
+    release = threading.Event()
 
     def grab(key):
-        conns[key] = db._get_read_conn()
+        with db._read_ctx() as conn:
+            conns[key] = conn
+            ready.wait(timeout=5.0)
+            release.wait(timeout=5.0)
 
     t1 = threading.Thread(target=grab, args=(1,))
     t2 = threading.Thread(target=grab, args=(2,))
-    t1.start(); t2.start(); t1.join(); t2.join()
-    assert conns[1] is not None and conns[2] is not None
+    t1.start(); t2.start()
+    ready.wait(timeout=5.0)
+    release.set()
+    t1.join(timeout=5.0); t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert conns[1] is not db._conn and conns[2] is not db._conn
     assert conns[1] is not conns[2]
 
 
-def test_read_conn_reused_within_thread(db):
-    assert db._get_read_conn() is db._get_read_conn()
+@pytest.mark.requires_wal
+def test_thread_churn_keeps_reader_pool_bounded_and_close_drains_it(db):
+    """Short-lived reader threads must not retain one descriptor each."""
+    thread_count = SessionDB._READ_POOL_SIZE * 8
+    start = threading.Barrier(thread_count)
+    failures = []
+
+    def read_once():
+        try:
+            start.wait(timeout=10.0)
+            assert db.get_session("s1")["id"] == "s1"
+        except BaseException as exc:  # pragma: no cover - reported below
+            failures.append(exc)
+
+    threads = [threading.Thread(target=read_once) for _ in range(thread_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert not failures
+    assert not any(thread.is_alive() for thread in threads)
+    assert len(db._read_pool_conns) <= SessionDB._READ_POOL_SIZE
+
+    db.close()
+    assert not db._read_pool_conns
+
+
+@pytest.mark.requires_wal
+def test_busy_reader_pool_falls_back_to_the_locked_writer(db):
+    ready = threading.Barrier(SessionDB._READ_POOL_SIZE + 1)
+    release = threading.Event()
+
+    def hold_reader():
+        with db._read_ctx() as conn:
+            assert conn is not db._conn
+            ready.wait(timeout=5.0)
+            release.wait(timeout=5.0)
+
+    threads = [threading.Thread(target=hold_reader) for _ in range(SessionDB._READ_POOL_SIZE)]
+    for thread in threads:
+        thread.start()
+    ready.wait(timeout=5.0)
+    try:
+        with db._read_ctx() as conn:
+            assert conn is db._conn
+            assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=5.0)
+    assert not any(thread.is_alive() for thread in threads)
 
 
 @pytest.mark.requires_wal
@@ -80,7 +139,7 @@ def test_read_your_writes(db):
 
 def test_non_wal_uses_locked_path(db):
     db._wal_active = False
-    assert db._get_read_conn() is None
+    assert db._acquire_read_conn() is None
     # And queries still work via the legacy path.
     assert db.get_session("s1")["id"] == "s1"
 
