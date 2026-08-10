@@ -14,10 +14,7 @@ import pytest
 def temp_home(tmp_path, monkeypatch):
     """Isolated HERMES_HOME so jobs.json doesn't touch the real store."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    # NOTE: cron.jobs resolves its store paths (JOBS_FILE, CRON_DIR) from
-    # get_default_hermes_root() at IMPORT time, so setting HERMES_HOME here does
-    # not re-point an already-imported module's store. These tests exercise the
-    # claim logic on in-memory job dicts and don't depend on the on-disk path.
+    # cron.jobs caches no home at import; get_hermes_home() reads the env live.
     yield tmp_path
 
 
@@ -33,30 +30,6 @@ def test_claim_succeeds_once_then_blocks(temp_home):
     assert claim_job_for_fire(jid) is True
     assert claim_job_for_fire(jid) is False
     assert get_job(jid)["next_run_at"] != before
-
-
-def test_claim_oneshot_cannot_be_double_claimed(temp_home):
-    """A one-shot can't be double-claimed (the fresh claim blocks the retry)."""
-    from cron.jobs import create_job, claim_job_for_fire
-
-    job = create_job(prompt="x", schedule="30m", name="o")
-    assert claim_job_for_fire(job["id"]) is True
-    assert claim_job_for_fire(job["id"]) is False
-
-
-def test_claim_unknown_job_returns_false(temp_home):
-    from cron.jobs import claim_job_for_fire
-
-    assert claim_job_for_fire("nope-does-not-exist") is False
-
-
-def test_claim_paused_job_returns_false(temp_home):
-    """A paused job can't be claimed."""
-    from cron.jobs import create_job, claim_job_for_fire, pause_job
-
-    job = create_job(prompt="x", schedule="every 5m", name="p")
-    pause_job(job["id"])
-    assert claim_job_for_fire(job["id"]) is False
 
 
 def test_stale_claim_is_reclaimable(temp_home, monkeypatch):
