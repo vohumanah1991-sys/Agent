@@ -370,6 +370,36 @@ class TestDeferredPlatformToolPreregistration:
             for r in caplog.records
         ), caplog.text
 
+    def test_partially_registered_tools_are_still_attributed(
+        self, tmp_path, probe, clean_registry, caplog
+    ):
+        """Tools registered before a mid-way failure are live — credit them.
+
+        `register_tools` is not transactional: whatever it registered before
+        raising stays in the registry. Leaving those unattributed makes
+        `hermes plugins list` under-report what the process is carrying, and
+        `_load_plugin`'s own diff cannot recover them later because they are
+        already inside its "before" snapshot.
+        """
+        from hermes_cli.plugins import PluginManager
+
+        manifest = _write_platform_plugin(tmp_path, "probeplat", with_tools_module=True)
+        tools_py = (Path(manifest.path) / "tools.py").read_text(encoding="utf-8")
+        (Path(manifest.path) / "tools.py").write_text(
+            tools_py + "    raise RuntimeError('boom after the first tool')\n",
+            encoding="utf-8",
+        )
+
+        mgr = PluginManager()
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+            mgr._register_deferred_platform(manifest)  # must not raise
+
+        # The tool really did register, so the plugin owns it.
+        assert mgr._plugins["probeplat-platform"].tools_registered == ["probeplat_call"]
+        assert mgr._predeclared_tools["probeplat-platform"] == ["probeplat_call"]
+        assert mgr._plugins["probeplat-platform"].deferred is True
+        assert any(r.levelno == logging.WARNING for r in caplog.records), caplog.text
+
     def test_declared_tools_with_no_tools_module_warns(
         self, tmp_path, probe, clean_registry, caplog
     ):

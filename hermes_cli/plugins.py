@@ -1825,6 +1825,9 @@ class PluginManager:
             )
             return
 
+        # Snapshotted outside the try so the failure path can tell which tools
+        # a partially-successful register_tools() left behind.
+        before = set(self._plugin_tool_names)
         try:
             module = self._load_directory_module(manifest)
             # Record the module even if nothing below registers: the package
@@ -1845,7 +1848,6 @@ class PluginManager:
                 )
                 return
 
-            before = set(self._plugin_tool_names)
             register_tools(PluginContext(manifest, self))
             registered = [
                 t for t in self._plugin_tool_names if t not in before
@@ -1860,15 +1862,28 @@ class PluginManager:
                 registered,
             )
         except Exception as exc:
+            # A register_tools() that registered some tools and THEN raised
+            # leaves those tools live in the registry. Credit them, or
+            # `hermes plugins list` under-reports what the process is actually
+            # carrying — and _load_plugin's own diff would miss them later
+            # too, since they are already in its "before" snapshot.
+            partial = [t for t in self._plugin_tool_names if t not in before]
+            if partial:
+                loaded.tools_registered = partial
+                self._predeclared_tools[lookup_key] = partial
+
             # Never let a client-tool import break discovery — the platform
             # stays deferred and behaves exactly as it did before. But a
             # broken tools.py produces the #78050 symptom itself (declared
             # tools missing from the session), so this has to be visible
             # without turning on debug logging to find it.
             logger.warning(
-                "Plugin '%s': client-tool pre-registration failed (%s); the "
-                "tools it declares will be missing from CLI/TUI sessions.",
+                "Plugin '%s': client-tool pre-registration failed after "
+                "registering %d of %d declared tool(s) (%s); the rest will be "
+                "missing from CLI/TUI sessions.",
                 lookup_key,
+                len(partial),
+                len(manifest.provides_tools),
                 exc,
                 exc_info=_PLUGINS_DEBUG,
             )
