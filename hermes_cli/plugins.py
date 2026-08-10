@@ -1877,14 +1877,25 @@ class PluginManager:
             # broken tools.py produces the #78050 symptom itself (declared
             # tools missing from the session), so this has to be visible
             # without turning on debug logging to find it.
+            #
+            # Where it failed is the first thing an operator needs: nothing
+            # registered points at the import or the module body, a partial
+            # run points at one tool's definition, and a full run that still
+            # raised points past the registrations entirely.
+            declared = len(manifest.provides_tools)
+            if not partial:
+                scope = f"before registering any of its {declared} declared tool(s)"
+            elif len(partial) >= declared:
+                scope = f"after registering all {declared} declared tool(s)"
+            else:
+                scope = f"after registering {len(partial)} of {declared} declared tool(s)"
             logger.warning(
-                "Plugin '%s': client-tool pre-registration failed after "
-                "registering %d of %d declared tool(s) (%s); the rest will be "
-                "missing from CLI/TUI sessions.",
+                "Plugin '%s': client-tool pre-registration failed %s (%s).%s",
                 lookup_key,
-                len(partial),
-                len(manifest.provides_tools),
+                scope,
                 exc,
+                "" if len(partial) >= declared else
+                " The remainder will be missing from CLI/TUI sessions.",
                 exc_info=_PLUGINS_DEBUG,
             )
 
@@ -1984,6 +1995,21 @@ class PluginManager:
                 "Failed to load plugin '%s': %s",
                 manifest.name, exc, exc_info=_PLUGINS_DEBUG,
             )
+        # A materialization that did NOT succeed — register() raised, or the
+        # module has none — still leaves any discovery-time pre-registrations
+        # live in the registry, and `loaded` is about to replace the deferred
+        # entry that was crediting them. Carry the attribution across or
+        # `hermes plugins list` drops to zero tools for tools the process is
+        # still serving (#78050). Only the success path above pops
+        # _predeclared_tools, so anything left here belongs to a failed load.
+        # `enabled` deliberately stays False: the adapter really did not load.
+        if not loaded.enabled:
+            _still_live = [
+                t for t in self._predeclared_tools.pop(_plugin_id, [])
+                if t in self._plugin_tool_names
+            ]
+            if _still_live:
+                loaded.tools_registered = _still_live
         self._plugins[manifest.key or manifest.name] = loaded
 
     def _load_directory_module(self, manifest: PluginManifest) -> types.ModuleType:

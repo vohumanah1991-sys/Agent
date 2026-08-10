@@ -394,11 +394,50 @@ class TestDeferredPlatformToolPreregistration:
         with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
             mgr._register_deferred_platform(manifest)  # must not raise
 
-        # The tool really did register, so the plugin owns it.
+        # Attribution without a live tool would be a lie, so check the registry
+        # itself rather than only the bookkeeping maps.
+        from toolsets import resolve_toolset
+
+        assert resolve_toolset("probeplat") == ["probeplat_call"]
         assert mgr._plugins["probeplat-platform"].tools_registered == ["probeplat_call"]
         assert mgr._predeclared_tools["probeplat-platform"] == ["probeplat_call"]
         assert mgr._plugins["probeplat-platform"].deferred is True
         assert any(r.levelno == logging.WARNING for r in caplog.records), caplog.text
+
+    def test_attribution_survives_a_materialization_that_also_fails(
+        self, tmp_path, probe, clean_registry, caplog
+    ):
+        """A failed materialize must not orphan the pre-registered tools.
+
+        The synthetic plugin's ``register()`` calls the same broken
+        ``register_tools`` without catching, so materializing raises. That
+        replaces the deferred ``LoadedPlugin`` with a fresh one — which used to
+        report zero tools while the tool was still live in the registry, so
+        `hermes plugins list` disagreed with what the process was serving.
+
+        ``enabled`` stays False on purpose: the adapter genuinely did not load.
+        """
+        from gateway.platform_registry import platform_registry
+        from hermes_cli.plugins import PluginManager
+        from toolsets import resolve_toolset
+
+        manifest = _write_platform_plugin(tmp_path, "probeplat", with_tools_module=True)
+        tools_py = (Path(manifest.path) / "tools.py").read_text(encoding="utf-8")
+        (Path(manifest.path) / "tools.py").write_text(
+            tools_py + "    raise RuntimeError('boom after the first tool')\n",
+            encoding="utf-8",
+        )
+
+        mgr = PluginManager()
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+            mgr._register_deferred_platform(manifest)
+            platform_registry.get("probeplat")  # gateway startup; register() raises
+
+        loaded = mgr._plugins["probeplat-platform"]
+        assert resolve_toolset("probeplat") == ["probeplat_call"]
+        assert loaded.tools_registered == ["probeplat_call"]
+        assert loaded.enabled is False
+        assert loaded.error
 
     def test_declared_tools_with_no_tools_module_warns(
         self, tmp_path, probe, clean_registry, caplog
