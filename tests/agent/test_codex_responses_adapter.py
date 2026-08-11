@@ -381,6 +381,64 @@ def test_preflight_codex_api_kwargs_drops_oversized_message_id_end_to_end():
     assert "id" not in message_item
 
 
+def test_preflight_codex_api_kwargs_drops_non_msg_prefix_uuid_id():
+    """ChatGPT Codex rejects UUID ids that lack the ``msg_`` prefix.
+
+    Live 2026-08-10 gpt-5.6-sol failure:
+    Invalid 'input[104].id': '7e5219c9-...'. Expected an ID that begins with 'msg'.
+    Length alone is not enough — short foreign UUIDs must also be dropped.
+    """
+    uuid_id = "7e5219c9-7237-4e69-be37-98b8d33c8564"
+    assert len(uuid_id) <= 64
+
+    kwargs = _preflight_codex_api_kwargs(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "You are Hermes.",
+            "input": [
+                {"role": "user", "content": "ping"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "pong"}],
+                    "id": uuid_id,
+                    "phase": "final_answer",
+                },
+            ],
+            "tools": [],
+            "store": False,
+        }
+    )
+
+    message_item = next(item for item in kwargs["input"] if item.get("type") == "message")
+    assert "id" not in message_item
+
+
+def test_chat_messages_to_responses_input_drops_non_msg_prefix_uuid_id():
+    uuid_id = "7e5219c9-7237-4e69-be37-98b8d33c8564"
+    messages = [
+        {
+            "role": "assistant",
+            "content": "pong",
+            "codex_message_items": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "pong"}],
+                    "id": uuid_id,
+                    "phase": "final_answer",
+                }
+            ],
+        }
+    ]
+    items = _chat_messages_to_responses_input(messages)
+    message_item = next(i for i in items if i.get("type") == "message" or i.get("role") == "assistant")
+    assert message_item.get("id") != uuid_id
+    assert "id" not in message_item or str(message_item.get("id", "")).startswith("msg_")
+
+
 # ---------------------------------------------------------------------------
 # _preflight_codex_api_kwargs — built-in (provider-executed) tools must pass
 # through validation.  Regression guard for the xAI native web_search

@@ -7406,6 +7406,11 @@ class AIAgent:
         tool_calls = api_msg.get("tool_calls")
         if not isinstance(tool_calls, list):
             return api_msg
+        if not tool_calls:
+            # Empty arrays are rejected by strict OpenAI-compatible providers
+            # (DeepSeek / OpenCode Go: "tool_calls: empty array"). Omit the key.
+            api_msg.pop("tool_calls", None)
+            return api_msg
         from agent.transports.chat_completions import _model_consumes_thought_signature
         _STRIP_KEYS = {"call_id", "response_item_id"}
         if not _model_consumes_thought_signature(model):

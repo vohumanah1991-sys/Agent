@@ -392,6 +392,25 @@ _RESPONSE_MESSAGE_STATUSES = {"completed", "incomplete", "in_progress"}
 # prefix-cache hits. Drop only the oversized ones on replay.
 _MAX_RESPONSES_ITEM_ID_LENGTH = 64
 
+# ChatGPT Codex Responses also requires message item ids to begin with
+# ``msg_``. Foreign/session UUIDs (e.g. ``7e5219c9-...``) fit under the
+# 64-char length cap but still 400 with:
+#   Invalid 'input[N].id': '...'. Expected an ID that begins with 'msg'.
+# Keep only ids that satisfy both constraints on replay.
+_RESPONSES_MESSAGE_ITEM_ID_PREFIX = "msg_"
+
+
+def _is_replayable_responses_message_item_id(item_id: Any) -> bool:
+    """Return True when *item_id* is safe to replay on Responses message items."""
+    if not isinstance(item_id, str):
+        return False
+    stripped = item_id.strip()
+    if not stripped:
+        return False
+    if len(stripped) > _MAX_RESPONSES_ITEM_ID_LENGTH:
+        return False
+    return stripped.startswith(_RESPONSES_MESSAGE_ITEM_ID_PREFIX)
+
 
 def _normalize_responses_message_status(value: Any, *, default: str = "completed") -> str:
     """Normalize a Responses assistant message status for replay.
@@ -580,12 +599,9 @@ def _chat_messages_to_responses_input(
                         item_id = raw_item.get("id")
                         if (
                             not is_github_responses
-                            and isinstance(item_id, str)
-                            and item_id.strip()
+                            and _is_replayable_responses_message_item_id(item_id)
                         ):
-                            stripped_id = item_id.strip()
-                            if len(stripped_id) <= _MAX_RESPONSES_ITEM_ID_LENGTH:
-                                replay_item["id"] = stripped_id
+                            replay_item["id"] = str(item_id).strip()
                         phase = raw_item.get("phase")
                         if isinstance(phase, str) and phase.strip():
                             replay_item["phase"] = phase.strip()
@@ -868,12 +884,9 @@ def _preflight_codex_input_items(
             item_id = item.get("id")
             if (
                 not is_github_responses
-                and isinstance(item_id, str)
-                and item_id.strip()
+                and _is_replayable_responses_message_item_id(item_id)
             ):
-                stripped_id = item_id.strip()
-                if len(stripped_id) <= _MAX_RESPONSES_ITEM_ID_LENGTH:
-                    normalized_item["id"] = stripped_id
+                normalized_item["id"] = str(item_id).strip()
             phase = item.get("phase")
             if isinstance(phase, str) and phase.strip():
                 normalized_item["phase"] = phase.strip()

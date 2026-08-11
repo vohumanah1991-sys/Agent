@@ -3459,7 +3459,14 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
                     seen_assistant_call_ids.add(cid)
                 kept_tcs.append(tc)
             if len(kept_tcs) != len(msg.get("tool_calls") or []):
-                msg = {**msg, "tool_calls": kept_tcs}
+                # Dedup can remove EVERY tool_call (all were duplicates). An
+                # empty ``tool_calls: []`` re-poisons DeepSeek/OpenCode Go
+                # with HTTP 400 "empty array" after the earlier strip pass.
+                # Drop the key entirely when nothing remains.
+                if kept_tcs:
+                    msg = {**msg, "tool_calls": kept_tcs}
+                else:
+                    msg = {k: v for k, v in msg.items() if k != "tool_calls"}
             deduped.append(msg)
         elif role == "tool":
             cid = (msg.get("tool_call_id") or "").strip()
@@ -3477,6 +3484,28 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
             "Pre-call sanitizer: removed %d duplicate tool_call_id reference(s)",
             removed_dupes,
         )
+
+    # Final defense: strip any empty/invalid tool_calls arrays that later
+    # passes reintroduced (dedup-to-empty, host-fed history, etc.).
+    final_messages: List[Dict[str, Any]] = []
+    final_dropped_empty = 0
+    for msg in messages:
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") == "assistant"
+            and "tool_calls" in msg
+            and not (isinstance(msg["tool_calls"], list) and msg["tool_calls"])
+        ):
+            msg = {k: v for k, v in msg.items() if k != "tool_calls"}
+            final_dropped_empty += 1
+        final_messages.append(msg)
+    if final_dropped_empty:
+        _ra().logger.debug(
+            "Pre-call sanitizer: final pass dropped empty/invalid tool_calls "
+            "on %d assistant message(s)",
+            final_dropped_empty,
+        )
+        messages = final_messages
     return messages
 
 
