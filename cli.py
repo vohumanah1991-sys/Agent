@@ -4701,6 +4701,11 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         self._agent_running = False
         self._pending_input = queue.Queue()
         self._interrupt_queue = queue.Queue()
+        # Conversational input injected by hosts/plugins (peer messages).
+        # Drained by process_loop BEFORE user input and never routed through
+        # the slash-command / bang-shell / file-drop paths — injected text is
+        # conversational input only (H-107 inert-control guarantee).
+        self._injected_input = queue.Queue()
         # Tracks whether the turn that just finished was interrupted via
         # Ctrl+C. Consumed by _maybe_continue_goal_after_turn so /goal loops
         # don't auto-queue another continuation on top of a user-cancelled
@@ -10134,6 +10139,74 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             print(f"    2. Or configure settings in {display_hermes_home()}/config.yaml")
             print()
     
+    # ------------------------------------------------------------------
+    # Public plugin message-injection seam (host-owned queues)
+    # ------------------------------------------------------------------
+
+    def inject_message(
+        self,
+        content: str,
+        role: str = "user",
+        *,
+        mode: str = "queue",
+        target_session: str | None = None,
+    ) -> bool:
+        """Inject a message into this CLI conversation (public plugin seam).
+
+        This is the host-owned counterpart of ``PluginContext.inject_message``
+        and the only supported way for hosts/plugins to deliver external text
+        into the interactive loop. It never exposes the private pending or
+        interrupt queues to callers.
+
+        Modes:
+
+        - ``queue`` (default): idle → the message starts a new turn; busy →
+          queued at the safe boundary (delivered after the active turn ends).
+          Never touches ``_interrupt_queue`` and never cancels an active tool.
+        - ``steer``: explicit mid-turn steering via ``agent.steer()`` when the
+          agent is running; degrades to a queued next-turn message when idle.
+        - ``interrupt``: legacy hard-interrupt behaviour (busy → interrupt
+          queue; the agent loop drains it mid-turn).
+
+        ``target_session`` must be ``None`` (this session) or this CLI's own
+        ``session_id``; any other value fails closed with ``False``.
+
+        Returns ``True`` when the message was accepted by the host.
+        """
+        if mode not in ("queue", "steer", "interrupt"):
+            return False
+        if target_session is not None and str(target_session) != str(self.session_id):
+            return False
+
+        msg = content if role == "user" else f"[{role}] {content}"
+
+        if mode == "interrupt":
+            if self._agent_running:
+                # Legacy hard-interrupt behaviour: the agent loop drains the
+                # interrupt queue mid-turn as conversational input.
+                self._interrupt_queue.put(msg)
+            else:
+                self._injected_input.put(msg)
+            return True
+
+        if mode == "steer":
+            agent = getattr(self, "agent", None)
+            if self._agent_running and agent is not None and hasattr(agent, "steer"):
+                try:
+                    return bool(agent.steer(msg))
+                except Exception:
+                    return False
+            # Idle (or steer unsupported): degrade to the next turn as
+            # conversational input.
+            self._injected_input.put(msg)
+            return True
+
+        # mode == "queue" — the safe default; never interrupts. Injected text
+        # is conversational input only: it bypasses the slash-command,
+        # bang-shell and file-drop paths in process_loop.
+        self._injected_input.put(msg)
+        return True
+
     def process_command(self, command: str) -> bool:
         """
         Process a slash command.
@@ -17676,9 +17749,19 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         def process_loop():
             while not self._should_exit:
                 try:
+                    # Injected (plugin/peer) conversational input is drained
+                    # first and is NEVER treated as a command, shell line or
+                    # file drop — see H-107 inert-control guarantee.
+                    try:
+                        injected = self._injected_input.get_nowait()
+                    except queue.Empty:
+                        injected = None
                     # Check for pending input with timeout
                     try:
-                        user_input = self._pending_input.get(timeout=0.1)
+                        if injected is not None:
+                            user_input = injected
+                        else:
+                            user_input = self._pending_input.get(timeout=0.1)
                     except queue.Empty:
                         # Periodic config watcher — auto-reload MCP on mcp_servers change
                         if not self._agent_running:
@@ -17690,6 +17773,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                             except Exception:
                                 pass
                         continue
+                    is_injected_input = injected is not None
 
                     # Voice-transcribed messages arrive wrapped in a sentinel
                     # so only genuine STT output gets the voice prefix (#65827).
@@ -17720,12 +17804,21 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                     # of sending the word to the agent. Voice transcripts are
                     # already stop-checked at the transcription points, so this
                     # only intercepts typed input.
-                    if not is_voice_input and self._typed_voice_stop(user_input):
+                    if (
+                        not is_injected_input
+                        and not is_voice_input
+                        and self._typed_voice_stop(user_input)
+                    ):
                         continue
                     
                     # Check for commands — but detect dragged/pasted file paths first.
-                    # See _detect_file_drop() for details.
-                    _file_drop = _detect_file_drop(user_input) if isinstance(user_input, str) else None
+                    # See _detect_file_drop() for details. Injected input skips
+                    # file-drop detection (peer text must not attach local files).
+                    _file_drop = (
+                        _detect_file_drop(user_input)
+                        if (not is_injected_input and isinstance(user_input, str))
+                        else None
+                    )
                     if _file_drop:
                         _drop_path = _file_drop["path"]
                         _remainder = _file_drop["remainder"]
@@ -17742,9 +17835,11 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
 
                     # A bare number right after a bare `/resume` prompt selects
                     # that session (see #34584). Checked before chat routing so
-                    # the digit isn't sent to the agent as a message.
+                    # the digit isn't sent to the agent as a message. Injected
+                    # input never participates in resume selection.
                     if (
-                        not _file_drop
+                        not is_injected_input
+                        and not _file_drop
                         and self._pending_resume_sessions
                         and isinstance(user_input, str)
                         and self._consume_pending_resume_selection(user_input)
@@ -17754,15 +17849,22 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                     # `!<command>` shell mode — run it here and loop back to
                     # idle. Checked BEFORE slash routing and before the chat
                     # path so nothing enters conversation history and no model
-                    # turn is spent. See handle_bang_shell().
+                    # turn is spent. See handle_bang_shell(). Injected input
+                    # is conversational only: it can never run a shell line.
                     if (
-                        not _file_drop
+                        not is_injected_input
+                        and not _file_drop
                         and isinstance(user_input, str)
                         and self.handle_bang_shell(user_input)
                     ):
                         continue
 
-                    if not _file_drop and isinstance(user_input, str) and _looks_like_slash_command(user_input):
+                    if (
+                        not is_injected_input
+                        and not _file_drop
+                        and isinstance(user_input, str)
+                        and _looks_like_slash_command(user_input)
+                    ):
                         _cprint(f"\n⚙️  {user_input}")
                         try:
                             if not self.process_command(user_input):

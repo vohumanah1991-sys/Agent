@@ -521,31 +521,77 @@ class PluginContext:
 
     # -- message injection --------------------------------------------------
 
-    def inject_message(self, content: str, role: str = "user") -> bool:
-        """Inject a message into the active conversation.
+    def inject_message(
+        self,
+        content: str,
+        role: str = "user",
+        *,
+        mode: str = "queue",
+        target_session=None,
+    ) -> bool:
+        """Inject a message into a live conversation (public plugin seam).
 
-        If the agent is idle (waiting for user input), this starts a new turn.
-        If the agent is running, this interrupts and injects the message.
+        The message is delivered through host-owned queues only: the plugin
+        never reaches into private CLI/gateway/TUI fields.
 
-        This enables plugins (e.g. remote control viewers, messaging bridges)
-        to send messages into the conversation from external sources.
+        - ``mode="queue"`` (default): idle target starts a new turn; a busy
+          target queues at the safe boundary and its active tool is never
+          interrupted.
+        - ``mode="steer"``: explicit mid-turn steering where the host
+          supports it.
+        - ``mode="interrupt"``: legacy hard-interrupt behaviour, retained
+          for compatibility.
 
-        Returns True if the message was queued successfully.
+        ``target_session`` is an opaque exact-session token captured from the
+        host lifecycle; ``None`` means the caller's own session. Unknown,
+        closed, rotated or unauthorised targets fail closed (``False``).
+
+        Gateway injection is disabled per plugin unless
+        ``plugins.entries.<plugin_id>.allow_gateway_injection: true`` is set
+        in config.yaml.
+
+        Injected text is conversational input only: it cannot invoke slash
+        commands, approve tools or answer protected confirmation prompts.
+
+        Returns ``True`` when the host accepted the message.
         """
-        cli = self._manager._cli_ref
-        if cli is None:
-            logger.warning("inject_message: no CLI reference (not available in gateway mode)")
+        if mode not in ("queue", "steer", "interrupt"):
             return False
 
-        msg = content if role == "user" else f"[{role}] {content}"
+        cli = self._manager._cli_ref
+        if cli is not None:
+            try:
+                return bool(
+                    cli.inject_message(
+                        content,
+                        role=role,
+                        mode=mode,
+                        target_session=target_session,
+                    )
+                )
+            except Exception:
+                return False
 
-        if getattr(cli, "_agent_running", False):
-            # Agent is mid-turn — interrupt with the message
-            cli._interrupt_queue.put(msg)
-        else:
-            # Agent is idle — queue as next input
-            cli._pending_input.put(msg)
-        return True
+        # No CLI attached (gateway, TUI/dashboard, headless serve): route via
+        # the host-owned routers registered by each surface. Dashboard takes
+        # precedence in serving processes, then the gateway.
+        for surface in ("tui", "gateway"):
+            router = _INJECTION_ROUTERS.get(surface)
+            if router is None:
+                continue
+            try:
+                plugin_id = self.manifest.key or self.manifest.name
+                if router(
+                    content,
+                    role=role,
+                    mode=mode,
+                    target_session=target_session,
+                    plugin_id=plugin_id,
+                ):
+                    return True
+            except Exception:
+                return False
+        return False
 
     # -- CLI command registration --------------------------------------------
 
@@ -2430,6 +2476,39 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> List[Any]:
     Returns a list of non-``None`` return values from plugin callbacks.
     """
     return get_plugin_manager().invoke_hook(hook_name, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Headless injection routers (TUI/dashboard and gateway hosts)
+# ---------------------------------------------------------------------------
+
+#: surface name -> sync router callable.  Hosts register themselves at
+#: import/startup; ``PluginContext.inject_message`` routes through them when
+#: no CLI reference is attached (gateway, dashboard, headless serve).
+#: Router signature: ``router(content, role, *, mode, target_session,
+#: plugin_id) -> bool``.  Registered routers are host-owned code; plugins
+#: never register here.
+_INJECTION_ROUTERS: Dict[str, Callable] = {}
+
+
+def register_injection_router(surface: str, router: Callable) -> None:
+    """Register a host-owned injection router for one surface.
+
+    ``surface`` is a short host name (``"tui"`` or ``"gateway"``).  The
+    router must be a plain sync callable with signature
+    ``(content, role, *, mode, target_session, plugin_id) -> bool`` and must
+    fail closed (return ``False``) for unknown or unauthorised targets.
+    """
+    if not surface or not callable(router):
+        logger.warning("register_injection_router: invalid surface/router ignored")
+        return
+    _INJECTION_ROUTERS[surface] = router
+    logger.debug("Registered injection router for surface %r", surface)
+
+
+def clear_injection_routers() -> None:
+    """Remove all registered injection routers (test isolation helper)."""
+    _INJECTION_ROUTERS.clear()
 
 
 def invoke_middleware(kind: str, **kwargs: Any) -> List[Any]:
