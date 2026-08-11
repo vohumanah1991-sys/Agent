@@ -1,4 +1,4 @@
-import { type ConnectionState, type GatewayEvent, resolveGatewayWsUrl } from '@hermes/shared'
+import { type ConnectionState, type GatewayEvent, isGatewayReauthRequired, resolveGatewayWsUrl } from '@hermes/shared'
 import { atom } from 'nanostores'
 
 import { HermesGateway } from '@/hermes'
@@ -30,11 +30,13 @@ interface RegistryConfig {
 interface Secondary {
   profile: string
   gateway: HermesGateway
+  commandLeases: number
   offEvent: () => void
   offState: () => void
+  openPromise: Promise<void> | null
   reconnectTimer: ReturnType<typeof setTimeout> | null
   reconnectAttempt: number
-  reconnecting: boolean
+  reconnecting: Promise<void> | null
   // While true the entry auto-reconnects on drop; pruning flips it off so a
   // deliberate close doesn't trigger the backoff loop.
   wantOpen: boolean
@@ -57,6 +59,7 @@ interface GatewayRegistryState {
   primaryProfile: string
   activeKey: string
   secondaries: Map<string, Secondary>
+  primaryReconnect: { gateway: HermesGateway; profile: string; promise: Promise<void> } | null
   $gateway: ReturnType<typeof atom<HermesGateway | null>>
 }
 
@@ -69,6 +72,7 @@ function createRegistryState(): GatewayRegistryState {
     primaryProfile: 'default',
     activeKey: 'default',
     secondaries: new Map<string, Secondary>(),
+    primaryReconnect: null,
     // The active gateway instance, exposed for inline message-stream
     // components (inline ClarifyTool, model overlays) that call gateway
     // methods without the instance threaded down through props.
@@ -95,6 +99,18 @@ function gatewayState(): GatewayRegistryState {
 }
 
 const g = gatewayState()
+
+// Keep HMR-surviving entries compatible when this module's registry shape grows.
+g.primaryReconnect ??= null
+
+for (const entry of g.secondaries.values()) {
+  entry.commandLeases ??= 0
+  entry.openPromise ??= null
+
+  if (typeof entry.reconnecting === 'boolean') {
+    entry.reconnecting = null
+  }
+}
 
 // Re-exported as a stable binding: the atom instance lives in `g`, so every hot
 // reload of this module hands back the SAME atom subscribers are already wired
@@ -168,16 +184,42 @@ function clearTimer(entry: Secondary): void {
 }
 
 async function openSecondary(entry: Secondary): Promise<void> {
-  const desktop = window.hermesDesktop
-
-  if (!desktop) {
-    return
+  if (entry.openPromise) {
+    return entry.openPromise
   }
 
-  const conn = await desktop.getConnection(entry.profile)
-  const wsUrl = await resolveGatewayWsUrl(desktop, conn)
-  await entry.gateway.connect(wsUrl)
-  void desktop.touchBackend?.(entry.profile).catch(() => undefined)
+  const attempt = (async () => {
+    const desktop = window.hermesDesktop
+
+    if (!desktop) {
+      return
+    }
+
+    const conn = await desktop.getConnection(entry.profile)
+    const wsUrl = await resolveGatewayWsUrl(desktop, conn)
+
+    // Profile switches and teardown can run while descriptor/ticket lookup
+    // awaits. Never resurrect an entry that was already disposed or replaced.
+    if (!entry.wantOpen || g.secondaries.get(entry.profile) !== entry) {
+      return
+    }
+
+    await entry.gateway.connect(wsUrl)
+
+    if (entry.wantOpen && g.secondaries.get(entry.profile) === entry) {
+      void desktop.touchBackend?.(entry.profile).catch(() => undefined)
+    }
+  })()
+
+  entry.openPromise = attempt
+
+  try {
+    await attempt
+  } finally {
+    if (entry.openPromise === attempt) {
+      entry.openPromise = null
+    }
+  }
 }
 
 function scheduleReconnect(entry: Secondary): void {
@@ -196,19 +238,31 @@ function scheduleReconnect(entry: Secondary): void {
 }
 
 async function reconnectSecondary(entry: Secondary): Promise<void> {
-  if (entry.reconnecting || !entry.wantOpen || isOpen(entry.gateway)) {
+  if (!entry.wantOpen || isOpen(entry.gateway)) {
     return
   }
 
-  entry.reconnecting = true
+  if (entry.reconnecting) {
+    return entry.reconnecting
+  }
+
+  const reconnecting = (async () => {
+    try {
+      await openSecondary(entry)
+      entry.reconnectAttempt = 0
+    } catch {
+      // Transport failure → fall through to the backoff below.
+    }
+  })()
+
+  entry.reconnecting = reconnecting
 
   try {
-    await openSecondary(entry)
-    entry.reconnectAttempt = 0
-  } catch {
-    // Transport failure → fall through to the backoff below.
+    await reconnecting
   } finally {
-    entry.reconnecting = false
+    if (entry.reconnecting === reconnecting) {
+      entry.reconnecting = null
+    }
 
     if (entry.wantOpen && !isOpen(entry.gateway)) {
       scheduleReconnect(entry)
@@ -222,11 +276,13 @@ function createSecondary(profile: string): Secondary {
   const entry: Secondary = {
     profile,
     gateway,
+    commandLeases: 0,
     offEvent: () => {},
     offState: () => {},
+    openPromise: null,
     reconnectTimer: null,
     reconnectAttempt: 0,
-    reconnecting: false,
+    reconnecting: null,
     wantOpen: true
   }
 
@@ -321,6 +377,162 @@ export async function ensureActiveGatewayOpen(): Promise<HermesGateway | null> {
   return isOpen(entry.gateway) ? entry.gateway : null
 }
 
+export type GatewayRequester = <T>(
+  method: string,
+  params?: Record<string, unknown>,
+  timeoutMs?: number,
+  signal?: AbortSignal
+) => Promise<T>
+
+export interface GatewayRequestLease {
+  request: GatewayRequester
+  release(): void
+}
+
+interface LeasedGatewayOwner {
+  gateway: HermesGateway
+  profile: string
+  secondary: Secondary | null
+}
+
+function ownerStillRegistered(owner: LeasedGatewayOwner): boolean {
+  return owner.secondary
+    ? owner.secondary.commandLeases > 0 &&
+        owner.secondary.wantOpen &&
+        g.secondaries.get(owner.profile) === owner.secondary &&
+        owner.secondary.gateway === owner.gateway
+    : g.primaryGateway === owner.gateway && g.primaryProfile === owner.profile
+}
+
+async function reconnectPrimary(owner: LeasedGatewayOwner): Promise<void> {
+  const current = g.primaryReconnect
+
+  if (current?.gateway === owner.gateway && current.profile === owner.profile) {
+    return current.promise
+  }
+
+  const attempt = (async () => {
+    const desktop = window.hermesDesktop
+
+    if (!desktop || !ownerStillRegistered(owner)) {
+      return
+    }
+
+    const conn = await desktop.getConnection(owner.profile)
+    const wsUrl = await resolveGatewayWsUrl(desktop, conn)
+
+    if (!ownerStillRegistered(owner)) {
+      return
+    }
+
+    await owner.gateway.connect(wsUrl)
+  })()
+
+  const reconnect = { gateway: owner.gateway, profile: owner.profile, promise: attempt }
+  g.primaryReconnect = reconnect
+
+  try {
+    await attempt
+  } finally {
+    if (g.primaryReconnect === reconnect) {
+      g.primaryReconnect = null
+    }
+  }
+}
+
+async function recoverLeasedGateway(owner: LeasedGatewayOwner): Promise<HermesGateway | null> {
+  if (!ownerStillRegistered(owner)) {
+    return null
+  }
+
+  if (isOpen(owner.gateway)) {
+    return owner.gateway
+  }
+
+  if (owner.secondary) {
+    clearTimer(owner.secondary)
+    owner.secondary.reconnectAttempt = 0
+    await reconnectSecondary(owner.secondary)
+  } else {
+    await reconnectPrimary(owner)
+  }
+
+  return ownerStillRegistered(owner) && isOpen(owner.gateway) ? owner.gateway : null
+}
+
+/**
+ * Pin a concrete profile/socket for one async command. The lease is acquired
+ * synchronously, so profile-switch pruning cannot dispose the source transport
+ * while an earlier metadata lookup is pending. Requests retain the normal
+ * disconnected → exact-owner reconnect → one retry semantics without ever
+ * consulting the newly active gateway.
+ */
+export function acquireGatewayRequestLease(gateway: HermesGateway, profile: string): GatewayRequestLease {
+  const key = normKey(profile)
+  const secondary = g.secondaries.get(key) ?? null
+  const owner: LeasedGatewayOwner = { gateway, profile: key, secondary }
+
+  if (
+    (secondary && secondary.gateway !== gateway) ||
+    (!secondary && (g.primaryGateway !== gateway || g.primaryProfile !== key))
+  ) {
+    throw new Error('Hermes source gateway unavailable')
+  }
+
+  if (secondary) {
+    secondary.commandLeases += 1
+  }
+
+  let released = false
+
+  return {
+    request: async <T>(method: string, params = {}, timeoutMs?: number, signal?: AbortSignal): Promise<T> => {
+      if (released || !ownerStillRegistered(owner)) {
+        throw new Error('Hermes source gateway unavailable')
+      }
+
+      try {
+        return await gateway.request<T>(method, params, timeoutMs, signal)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+
+        if (!/not connected|connection closed/i.test(message)) {
+          throw error
+        }
+
+        let recovered: HermesGateway | null
+
+        try {
+          recovered = await recoverLeasedGateway(owner)
+        } catch (reconnectError) {
+          if (isGatewayReauthRequired(reconnectError)) {
+            throw reconnectError
+          }
+
+          throw error
+        }
+
+        if (!recovered || released || !ownerStillRegistered(owner)) {
+          throw error
+        }
+
+        return recovered.request<T>(method, params, timeoutMs, signal)
+      }
+    },
+    release: () => {
+      if (released) {
+        return
+      }
+
+      released = true
+
+      if (secondary) {
+        secondary.commandLeases = Math.max(0, secondary.commandLeases - 1)
+      }
+    }
+  }
+}
+
 // Wake signal (sleep/network/visibility): nudge every live secondary back open.
 export function reconnectSecondaryGateways(): void {
   for (const entry of g.secondaries.values()) {
@@ -360,7 +572,7 @@ function disposeSecondary(entry: Secondary): void {
 // (profiles with a running / needs-input session). Bounds cost to live work.
 export function pruneSecondaryGateways(keep: Set<string>): void {
   for (const [key, entry] of [...g.secondaries]) {
-    if (key === g.activeKey || keep.has(key)) {
+    if (key === g.activeKey || keep.has(key) || entry.commandLeases > 0) {
       continue
     }
 
