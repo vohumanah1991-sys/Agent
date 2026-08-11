@@ -110,6 +110,25 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             last_error TEXT
         )"""
     )
+    # Message-continuity metadata is additive so older binaries and rows remain
+    # readable.  Keep this migration here (rather than only in the continuity
+    # module) because delivery_ledger may be the first state.db client opened.
+    additive_columns = {
+        "source_event_key": "TEXT",
+        "session_id": "TEXT",
+        "transcript_message_row_id": "INTEGER",
+        "platform_message_id": "TEXT",
+        "reply_anchor_message_id": "TEXT",
+        "delivery_state": "TEXT",
+    }
+    existing = {
+        row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")
+    }
+    for name, column_type in additive_columns.items():
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE delivery_obligations ADD COLUMN {name} {column_type}"
+            )
 
 
 @contextmanager

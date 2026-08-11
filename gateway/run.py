@@ -10863,6 +10863,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 continue
 
+            # A legacy interactive resume marker does not contain the accepted
+            # inbound event.  Inventing an empty event here used to submit a
+            # blank user turn after restart.  Journal-backed events are replayed
+            # separately from their durable payload; legacy interactive
+            # sessions must wait for the next real user message.
+            if getattr(adapter, "interactive_resume", True):
+                logger.warning(
+                    "legacy-resume-unrecoverable: waiting for a real inbound "
+                    "message for session %s",
+                    entry.session_key,
+                )
+                continue
+
             # Claim the session slot *before* spawning the task so that an
             # inbound message arriving between task creation and the task's
             # first await (where _process_message_background sets the real
@@ -10873,11 +10886,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _resume_state.turn.started_ts = time.time()
             self._persist_active_agents()
 
-            # Empty-text internal event — the _is_resume_pending branch in
-            # _handle_message_with_agent prepends the proper reason-aware
-            # system note before the turn runs.
+            # Non-interactive event sources have no human who can provide a new
+            # turn.  Preserve their existing recovery behavior, but carry an
+            # explicit non-empty directive rather than a blank synthetic user
+            # event.
             event = MessageEvent(
-                text="",
+                text=build_resume_recovery_note(reason=entry.resume_reason),
                 message_type=MessageType.TEXT,
                 source=source,
                 internal=True,
