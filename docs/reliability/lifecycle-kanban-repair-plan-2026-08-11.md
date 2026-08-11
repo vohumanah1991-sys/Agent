@@ -76,7 +76,8 @@ Two workflow defects are evidenced:
 ### 4. Review and completion evidence
 
 - Preserve first-class same-card review (`review_requested` / `changes_requested`) as the normal path.
-- Diagnose legacy `review-required:` parent/child deadlocks and escalate; do not rewrite their graph automatically.
+- Route new worker attempts to `kanban_block(reason="review-required: …")` into first-class same-card review, preserving the gate without creating a sticky parent block.
+- Diagnose already-persisted legacy `review-required:` parent/child deadlocks and escalate; do not rewrite their live graph automatically.
 - Persist goal-judge rejection fingerprints as task events.
 - Include structured, redacted completion evidence (summary, declared verification metadata, and validated continuation-card IDs) in judge input so it evaluates the card’s scoped role rather than the whole project.
 - On a repeated identical rejection, do not bypass the judge. Convert the run to a `needs_input` completion-judge-loop block and create a board incident for human review.

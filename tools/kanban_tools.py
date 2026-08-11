@@ -982,6 +982,32 @@ def _handle_block(args: dict, **kw) -> str:
                     f"completion judge will evaluate it."
                 )
         try:
+            # Legacy workers used `review-required:` as a sticky needs_input
+            # block while downstream reviewer cards depended on this parent.
+            # That graph can never promote. Route the exact legacy sentinel to
+            # the existing first-class same-card review state instead. This
+            # strengthens the review gate; it never completes or auto-approves.
+            if reason.lower().startswith("review-required:"):
+                review_summary = reason.split(":", 1)[1].strip() or reason
+                ok, fail_reason = kb.request_review(
+                    conn,
+                    tid,
+                    summary=review_summary,
+                    expected_run_id=_worker_run_id(tid),
+                    with_reason=True,
+                )
+                if not ok:
+                    return tool_error(
+                        "could not route legacy review block to first-class "
+                        f"review: {fail_reason or 'run state changed'}"
+                    )
+                run = kb.latest_run(conn, tid)
+                return _ok(
+                    task_id=tid,
+                    run_id=run.id if run else None,
+                    status="review",
+                    routed_from_legacy_review_block=True,
+                )
             supervisor_id = None
             if adaptive_config is not None and adaptive_board is not None:
                 from hermes_cli.kanban_supervisor import (

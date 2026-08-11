@@ -39,6 +39,48 @@ def test_completion_judge_receives_structured_scoped_evidence(monkeypatch: pytes
     assert "Evaluate only this card's scoped role" in captured["goal"]
 
 
+def test_review_required_block_routes_to_first_class_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "kanban.db"
+    conn = kb.connect(db_path)
+    task_id = kb.create_task(
+        conn,
+        title="Implementation ready for review",
+        body="Review is mandatory",
+        assignee="devbuilder",
+        goal_mode=False,
+    )
+    claimed = kb.claim_task(conn, task_id, claimer="devbuilder:test")
+    assert claimed
+    conn.close()
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claimed.current_run_id))
+
+    result = json.loads(
+        kt._handle_block(
+            {
+                "reason": "review-required: implementation and focused tests complete",
+                "kind": "needs_input",
+            }
+        )
+    )
+    assert result["status"] == "review"
+    assert result["routed_from_legacy_review_block"] is True
+    conn = kb.connect(db_path)
+    task = kb.get_task(conn, task_id)
+    assert task is not None
+    assert task.status == "review"
+    assert task.block_kind is None
+    events = kb.list_events(conn, task_id)
+    assert any(event.kind == "review_requested" for event in events)
+    assert not any(event.kind == "blocked" for event in events)
+    conn.close()
+
+
 def test_repeated_identical_judge_rejection_blocks_for_human_without_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
