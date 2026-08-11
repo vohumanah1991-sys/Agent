@@ -57,7 +57,7 @@ from agent.secret_sources._cache import (
     FetchResult,
     is_valid_env_name as _is_valid_env_name,
 )
-from agent.secret_sources.base import ErrorKind, SecretSource
+from agent.secret_sources.base import ErrorKind, SecretSource, get_source_environment
 
 logger = logging.getLogger(__name__)
 
@@ -711,7 +711,19 @@ def _run_bws_list(
     bws: Path, access_token: str, project_id: str, server_url: str = ""
 ) -> Tuple[Dict[str, str], List[str]]:
     cmd = [str(bws), "secret", "list", project_id, "--output", "json"]
-    env = _bws_child_env(access_token, server_url=server_url)
+    # bws child intentionally receives the access token.  For the legacy
+    # single-profile path (os.environ) we use a minimal allowlisted env so
+    # AI provider credentials can't leak.  Under a profile-local fetch the
+    # source_env already contains only global-safe + profile-scoped values.
+    source_env = get_source_environment()
+    if source_env is os.environ:
+        env = _bws_child_env(access_token, server_url=server_url)
+    else:
+        env = dict(source_env)
+        env["BWS_ACCESS_TOKEN"] = access_token
+        env.setdefault("NO_COLOR", "1")
+        if server_url:
+            env["BWS_SERVER_URL"] = server_url
     # bws child intentionally receives the access token; exact preservation
     # (BWS_SERVER_URL manual overrides etc. must survive untouched).
     from tools.environments.local import build_subprocess_env
