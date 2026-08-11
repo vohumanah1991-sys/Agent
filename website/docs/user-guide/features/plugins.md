@@ -317,25 +317,59 @@ In a running session, `/plugins` shows which plugins are currently loaded.
 
 ## Injecting Messages
 
-Plugins can inject messages into the active conversation using `ctx.inject_message()`:
+Plugins can inject messages into a live conversation using `ctx.inject_message()`:
 
 ```python
 ctx.inject_message("New data arrived from the webhook", role="user")
+# Safe default: queue — busy sessions are never interrupted.
+ctx.inject_message("Please check the new schema", mode="queue")
 ```
 
-**Signature:** `ctx.inject_message(content: str, role: str = "user") -> bool`
+**Signature:** `ctx.inject_message(content: str, role: str = "user", *, mode: str = "queue", target_session=None) -> bool`
+
+The `mode` argument selects the delivery behaviour:
+
+- `"queue"` (default): an **idle** target starts a new turn; a **busy** target
+  queues the message at the safe boundary (after the active turn ends). The
+  active tool is **never** interrupted.
+- `"steer"`: explicit mid-turn steering where the host supports it
+  (CLI and dashboard). Falls back to queueing when unsupported or idle.
+- `"interrupt"`: the legacy hard-interrupt behaviour, retained for
+  compatibility. Use only when the caller genuinely needs to stop the
+  active turn.
+
+`target_session` is an opaque exact-session token captured from the host
+lifecycle. `None` means the caller's own session. Unknown, closed, rotated
+or unauthorised targets **fail closed** and return `False`.
 
 How it works:
 
-- If the agent is **idle** (waiting for user input), the message is queued as the next input and starts a new turn.
-- If the agent is **mid-turn** (actively running), the message interrupts the current operation — the same as a user typing a new message and pressing Enter.
+- If the agent is **idle**, the message is queued as the next input and starts a new turn.
+- If the agent is **mid-turn** and `mode="queue"`, the message is held until the safe boundary — it does not interrupt the current operation.
 - For non-`"user"` roles, the content is prefixed with `[role]` (e.g. `[system] ...`).
-- Returns `True` if the message was queued successfully, `False` if no CLI reference is available (e.g. in gateway mode).
+- Injected text is **conversational input only**: it can never invoke slash
+  commands, approve tools, run shell lines or answer protected
+  confirmation/clarification prompts.
+- Returns `True` if the host accepted the message, `False` otherwise.
 
-This enables plugins like remote control viewers, messaging bridges, or webhook receivers to feed messages into the conversation from external sources.
+Surfaces:
+
+- **CLI sessions** are supported directly.
+- **TUI/dashboard sessions** (`hermes serve`, the desktop app) are supported
+  with exact-session targeting.
+- **Gateway sessions** are supported but disabled per plugin by default: set
+  `plugins.entries.<plugin-id>.allow_gateway_injection: true` in
+  `config.yaml` to enable. Injection reuses the session's existing authorised
+  platform route and never fabricates a synthetic route.
+
+This enables plugins like remote control viewers, messaging bridges, or
+webhook receivers to feed messages into the conversation from external
+sources.
 
 :::note
-`inject_message` is only available in CLI mode. In gateway mode, there is no CLI reference and the method returns `False`.
+Older Hermes builds without the `mode`/`target_session` parameters behave as
+before: CLI-only, busy sessions interrupted. Feature-detect by inspecting the
+signature if your plugin must support both.
 :::
 
 See the **[full guide](/developer-guide/plugins)** for handler contracts, schema format, hook behavior, error handling, and common mistakes.
