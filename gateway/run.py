@@ -10957,48 +10957,55 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 result = None
             try:
                 if result is not None and getattr(result, "success", False):
+                    if not getattr(result, "message_id", None):
+                        # A provider may accept a visible message without
+                        # returning its stable identity. Recovery cannot bind
+                        # replies to that message, so retiring the obligation
+                        # would make the continuity loss permanent. Preserve
+                        # it as an ambiguous failure: the next dead-owner
+                        # recovery carries RECOVERED_MARKER, and resume state
+                        # remains pending until a bindable ACK is obtained.
+                        await asyncio.to_thread(
+                            mark_failed,
+                            row["obligation_id"],
+                            "redelivery accepted without stable message id",
+                        )
+                        logger.warning(
+                            "obligation %s: redelivery ACK omitted message id; "
+                            "leaving recoverable",
+                            row["obligation_id"],
+                        )
+                        continue
                     continuity_recorded = not row.get("source_event_key")
                     if row.get("source_event_key"):
                         try:
                             from gateway import message_continuity as _mc
 
-                            if getattr(result, "message_id", None):
-                                await asyncio.to_thread(
-                                    _mc.create_binding,
-                                    platform=row["platform"],
-                                    chat_id=row["chat_id"],
-                                    thread_id=row.get("thread_id"),
-                                    platform_message_id=str(result.message_id),
-                                    profile_scope=str(
-                                        row.get("profile_scope") or "default"
-                                    ),
-                                    owner_user_scope=str(
-                                        row.get("owner_user_scope") or ""
-                                    ),
-                                    session_key=str(row.get("session_key") or ""),
-                                    session_id=str(row.get("session_id") or ""),
-                                    transcript_message_row_id=row.get(
-                                        "transcript_message_row_id"
-                                    ),
-                                    source_event_key=row.get("source_event_key"),
-                                    delivery_kind="recovered_reply",
-                                    segment_index=0,
-                                    content_sha256=_mc._sha256(row["content"]),
-                                    reply_anchor_message_id=row.get(
-                                        "reply_anchor_message_id"
-                                    ),
-                                )
-                            else:
-                                await asyncio.to_thread(
-                                    _mc.record_delivered_unbound,
-                                    platform=row["platform"],
-                                    chat_id=row["chat_id"],
-                                    thread_id=row.get("thread_id"),
-                                    session_key=str(row.get("session_key") or ""),
-                                    session_id=str(row.get("session_id") or ""),
-                                    source_event_key=row.get("source_event_key"),
-                                    reason="redelivery_no_message_id",
-                                )
+                            await asyncio.to_thread(
+                                _mc.create_binding,
+                                platform=row["platform"],
+                                chat_id=row["chat_id"],
+                                thread_id=row.get("thread_id"),
+                                platform_message_id=str(result.message_id),
+                                profile_scope=str(
+                                    row.get("profile_scope") or "default"
+                                ),
+                                owner_user_scope=str(
+                                    row.get("owner_user_scope") or ""
+                                ),
+                                session_key=str(row.get("session_key") or ""),
+                                session_id=str(row.get("session_id") or ""),
+                                transcript_message_row_id=row.get(
+                                    "transcript_message_row_id"
+                                ),
+                                source_event_key=row.get("source_event_key"),
+                                delivery_kind="recovered_reply",
+                                segment_index=0,
+                                content_sha256=_mc._sha256(row["content"]),
+                                reply_anchor_message_id=row.get(
+                                    "reply_anchor_message_id"
+                                ),
+                            )
                             continuity_recorded = True
                         except Exception:
                             logger.exception(

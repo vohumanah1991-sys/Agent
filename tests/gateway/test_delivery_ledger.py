@@ -287,6 +287,47 @@ class TestGatewayRedeliverySweep:
         assert _row("ob-1")["state"] == "pending"
         runner._async_session_store.clear_resume_pending.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_recovered_ack_without_message_id_stays_recoverable(self):
+        """A visible recovery ACK without a stable provider message ID cannot
+        be reply-bound, so it must remain recoverable and the next retry must
+        carry the ambiguity marker instead of retiring the obligation."""
+        from gateway.config import Platform
+
+        _record(
+            session_key="agent:main:telegram:dm:100:thread:900",
+            platform="telegram",
+            chat_id="100",
+            thread_id="900",
+            source_event_key="event-original",
+            session_id="sess-original",
+            profile_scope="research",
+            owner_user_scope="u1",
+        )
+        _orphan("ob-1")
+        adapter = self._adapter()
+        adapter.send.return_value.message_id = None
+        runner = self._runner()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+
+        assert await runner._redeliver_pending_obligations() == 0
+        assert _row("ob-1")["state"] == "failed"
+        assert _row("ob-1")["attempts"] == 1
+        runner._async_session_store.clear_resume_pending.assert_not_awaited()
+
+        _orphan("ob-1")
+        adapter.send.reset_mock()
+        adapter.send.return_value.message_id = "recovered-100"
+
+        assert await runner._redeliver_pending_obligations() == 1
+        assert adapter.send.call_args.kwargs["content"].startswith(
+            dl.RECOVERED_MARKER
+        )
+        assert _row("ob-1")["state"] == "delivered"
+        runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
+            "agent:main:telegram:dm:100:thread:900"
+        )
+
     @pytest.mark.parametrize(
         ("send_success", "ledger_method"),
         [(True, "mark_delivered"), (False, "mark_failed")],
