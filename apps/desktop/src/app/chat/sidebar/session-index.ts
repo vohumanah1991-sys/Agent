@@ -1,6 +1,25 @@
 import type { SessionInfo } from '@/types/hermes'
 
 /**
+ * Filter a session list to only rows that belong to `profileScope`.
+ *
+ * The explicit all-profiles mode passes every row through unchanged. A concrete
+ * profile key keeps only sessions whose normalized profile matches. The input
+ * array is never mutated; it keeps its reference when no filtering is needed.
+ */
+export function filterByProfile(sessions: SessionInfo[], profileScope: string, showAllProfiles: boolean): SessionInfo[] {
+  if (showAllProfiles) {
+    return sessions
+  }
+
+  // Sessions without an explicit profile tag belong to default, not an
+  // invisible profile. `profileScope` is normalized by the profile store.
+  const filtered = sessions.filter(session => ((session.profile ?? '').trim() || 'default') === profileScope)
+
+  return filtered.length === sessions.length ? sessions : filtered
+}
+
+/**
  * Index sessions by every id a pin might be stored under.
  *
  * The sidebar fetches three independent slices — recents, cron, and messaging
