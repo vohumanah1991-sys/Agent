@@ -100,6 +100,20 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
         assert kb.get_task(conn, child).status == "ready"
 
 
+def test_parentless_dependency_block_is_rejected(kanban_home: Path) -> None:
+    """kind='dependency' without an unresolved parent must not route to todo.
+
+    A parentless task would instantly re-promote to ready, letting a goal
+    worker terminate its run with no durable state change (judge bypass).
+    """
+    with kb.connect_closing() as conn:
+        tid = _running_task(conn, title="no-parents")
+        with pytest.raises(ValueError, match="requires at least one unresolved parent"):
+            kb.block_task(conn, tid, reason="wait", kind="dependency")
+        task = kb.get_task(conn, tid)
+        assert task.status == "running"
+
+
 # ---------------------------------------------------------------------------
 # Completion resets loop memory
 # ---------------------------------------------------------------------------

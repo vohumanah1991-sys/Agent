@@ -454,6 +454,44 @@ def test_review_dependency_wait_reenters_review_after_parent_finishes(conn) -> N
     assert resumed.status == "review"
 
 
+def test_review_dependency_wait_with_all_done_parents_is_rejected(conn) -> None:
+    """A dependency block is rejected when no parent remains unresolved.
+
+    Otherwise the task would route to todo and immediately re-promote,
+    letting a worker terminate a review run with no durable wait state.
+    """
+    parent_id = kb.create_task(conn, title="Done parent", assignee="planner")
+    assert kb.complete_task(conn, parent_id)
+    task_id = kb.create_task(
+        conn,
+        title="Review with satisfied parents",
+        assignee="builder",
+        parents=[parent_id],
+    )
+    implementation = kb.claim_task(conn, task_id)
+    assert implementation is not None
+    assert kb.request_review(
+        conn,
+        task_id,
+        summary="ready",
+        reviewer="reviewer",
+        expected_run_id=implementation.current_run_id,
+    )
+    review = kb.claim_review_task(conn, task_id)
+    assert review is not None
+    with pytest.raises(ValueError, match="requires at least one unresolved parent"):
+        kb.block_task(
+            conn,
+            task_id,
+            reason="dependency: no wait needed",
+            kind="dependency",
+            expected_run_id=review.current_run_id,
+        )
+    unchanged = kb.get_task(conn, task_id)
+    assert unchanged is not None
+    assert unchanged.status in ("review", "running")
+
+
 def test_crashed_and_timed_out_review_runs_retry_in_review_phase(
     conn,
     monkeypatch: pytest.MonkeyPatch,
