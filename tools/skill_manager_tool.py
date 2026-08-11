@@ -646,18 +646,20 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     """
     Find a skill by name across all skill directories.
 
-    Searches the local skills dir (~/.hermes/skills/) first, then any
-    external dirs configured via skills.external_dirs.  Returns
-    {"path": Path} or None.
+    Accepts both bare names (``"dev-team"``) and category-qualified names
+    (``"tristar/dev-team"``).  The stored skill directory is the leaf
+    directory, so a qualified lookup matches the leaf and ignores the
+    category segment as a lookup hint.
     """
     from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
+    leaf = name.rsplit("/", 1)[-1]
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
             continue
         for skill_md in skills_dir.rglob("SKILL.md"):
             if is_excluded_skill_path(skill_md):
                 continue
-            if skill_md.parent.name == name:
+            if skill_md.parent.name == leaf:
                 return {"path": skill_md.parent}
     return None
 
