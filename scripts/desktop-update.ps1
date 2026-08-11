@@ -122,7 +122,11 @@ function Show-ProgressWindow {
         # `cmd start /min` spawned us backgrounded; TopMost keeps the window
         # above others but does not take activation. Claim it explicitly so
         # the progress window is what the user sees during the update.
+        # NOTE: /min minimized the whole PowerShell process, so the WinForms
+        # window inherits the minimized state and Activate() is a no-op.
+        # SW_RESTORE (9) un-minimizes before claiming foreground (2026-08-12).
         try {
+            if ($script:Win32) { [HermesHandoff.Win32]::ShowWindow($form.Handle, 9) | Out-Null }  # SW_RESTORE
             $form.Activate()
             if ($script:Win32) { [HermesHandoff.Win32]::SetForegroundWindow($form.Handle) | Out-Null }
         } catch {}
