@@ -93,7 +93,7 @@ def test_load_busy_text_mode_follows_input_mode_and_honors_legacy(tmp_path, monk
 async def test_request_restart_is_idempotent():
     runner, _adapter = make_restart_runner()
     runner.stop = AsyncMock()
-    runner._launch_detached_restart_command = AsyncMock()
+    runner._launch_detached_restart_command = AsyncMock(return_value=True)
 
     # _run_restart is held on self._restart_task and is intentionally NOT in
     # _background_tasks, so _stop_impl's cancel loop can't abort it mid-await
@@ -115,11 +115,43 @@ async def test_request_restart_is_idempotent():
 
 
 @pytest.mark.asyncio
+async def test_detached_restart_aborts_when_respawn_helper_cannot_start():
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+
+    async def _fail_after_latching():
+        runner._detached_restart_helper_started = True
+        raise OSError("spawn failed")
+
+    runner._launch_detached_restart_command = AsyncMock(side_effect=_fail_after_latching)
+
+    assert runner.request_restart(detached=True, via_service=False) is True
+    assert runner._restart_task is not None
+    await runner._restart_task
+
+    runner.stop.assert_not_awaited()
+    assert runner._restart_requested is False
+    assert runner._restart_detached is False
+    assert runner._restart_task_started is False
+    assert runner._detached_restart_helper_started is False
+    assert runner._draining is False
+
+    # A retry must attempt a new helper, not trust a stale success latch.
+    runner._launch_detached_restart_command = AsyncMock(return_value=True)
+    assert runner.request_restart(detached=True, via_service=False) is True
+    assert runner._restart_task is not None
+    await runner._restart_task
+    runner.stop.assert_awaited_once_with(
+        restart=True, detached_restart=True, service_restart=False
+    )
+
+
+@pytest.mark.asyncio
 async def test_request_restart_defers_stop_until_active_turn_finishes():
     """Regression for #77184: requesting turn must not enter the drain set."""
     runner, _adapter = make_restart_runner()
     runner.stop = AsyncMock()
-    runner._launch_detached_restart_command = AsyncMock()
+    runner._launch_detached_restart_command = AsyncMock(return_value=True)
     runner._restart_after_turn_timeout = 5.0
     session_key = "agent:main:telegram:dm:123"
     runner._running_agents[session_key] = MagicMock()

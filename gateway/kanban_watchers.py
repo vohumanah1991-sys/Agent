@@ -983,6 +983,141 @@ class GatewayKanbanWatchersMixin:
                     path, exc,
                 )
 
+    async def _kanban_board_incident_watcher(self, interval: float = 5.0) -> None:
+        """Deliver deduplicated board incidents to Telegram home/admin.
+
+        Only the dispatcher lock owner sends, so multiplex/profile gateways
+        cannot duplicate alerts. A row is marked sent only after the adapter
+        reports success; acknowledgement is independent and never mutates the
+        affected task.
+        """
+        try:
+            from gateway.config import Platform
+            from hermes_cli import kanban_db as _kb
+            from hermes_cli.kanban_board_incidents import (
+                claim_delivery,
+                format_incident_message,
+                list_pending_delivery,
+                mark_delivered,
+                release_delivery_claim,
+            )
+        except Exception:
+            logger.warning("kanban board escalation: dependencies unavailable; disabled")
+            return
+
+        await asyncio.sleep(7)
+        while getattr(self, "_running", False):
+            try:
+                if not self._owns_kanban_dispatcher_lock():
+                    await asyncio.sleep(interval)
+                    continue
+                config = getattr(self, "config")
+                home = config.get_home_channel(Platform.TELEGRAM)
+                adapter = getattr(self, "_authorization_adapter")(
+                    Platform.TELEGRAM, None
+                )
+                if home is None or adapter is None:
+                    logger.error(
+                        "kanban board escalation: Telegram admin/home destination unavailable"
+                    )
+                    await asyncio.sleep(interval)
+                    continue
+
+                def _collect_pending():
+                    pending = []
+                    try:
+                        boards = _kb.list_boards(include_archived=False)
+                    except Exception:
+                        boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+                    seen = set()
+                    for meta in boards:
+                        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+                        try:
+                            db_path = str(_kb.kanban_db_path(slug).resolve())
+                        except Exception:
+                            db_path = slug
+                        if db_path in seen:
+                            continue
+                        seen.add(db_path)
+                        conn = _kb.connect(board=slug)
+                        try:
+                            pending.extend(
+                                (slug, incident)
+                                for incident in list_pending_delivery(conn)
+                            )
+                        finally:
+                            conn.close()
+                    return pending
+
+                for board_slug, incident in await asyncio.to_thread(_collect_pending):
+                    def _claim():
+                        conn = _kb.connect(board=board_slug)
+                        try:
+                            return claim_delivery(conn, incident.incident_id)
+                        finally:
+                            conn.close()
+
+                    if not await asyncio.to_thread(_claim):
+                        continue
+                    metadata = {}
+                    if getattr(home, "thread_id", None):
+                        metadata["thread_id"] = home.thread_id
+                    try:
+                        result = await adapter.send(
+                            home.chat_id,
+                            format_incident_message(board_slug, incident),
+                            metadata=metadata,
+                        )
+                    except Exception:
+                        def _release():
+                            conn = _kb.connect(board=board_slug)
+                            try:
+                                return release_delivery_claim(
+                                    conn, incident.incident_id
+                                )
+                            finally:
+                                conn.close()
+                        await asyncio.to_thread(_release)
+                        raise
+                    if getattr(result, "success", True) is False:
+                        def _release_failed_result():
+                            conn = _kb.connect(board=board_slug)
+                            try:
+                                return release_delivery_claim(
+                                    conn, incident.incident_id
+                                )
+                            finally:
+                                conn.close()
+                        await asyncio.to_thread(_release_failed_result)
+                        raise RuntimeError(
+                            "Telegram board incident delivery failed: "
+                            f"{getattr(result, 'error', None) or 'unknown error'}"
+                        )
+
+                    def _mark():
+                        conn = _kb.connect(board=board_slug)
+                        try:
+                            return mark_delivered(conn, incident.incident_id)
+                        finally:
+                            conn.close()
+
+                    if not await asyncio.to_thread(_mark):
+                        logger.warning(
+                            "kanban board escalation [%s]: incident %s changed "
+                            "state before delivery commit",
+                            board_slug,
+                            incident.incident_id,
+                        )
+                        continue
+                    logger.info(
+                        "kanban board escalation [%s]: delivered incident %s",
+                        board_slug,
+                        incident.incident_id,
+                    )
+            except Exception:
+                logger.exception("kanban board escalation: delivery tick failed")
+            await asyncio.sleep(interval)
+
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.
 
@@ -1293,7 +1428,7 @@ class GatewayKanbanWatchersMixin:
                             "continuing ordinary dispatch",
                             slug,
                         )
-                return _kb.dispatch_once(
+                dispatch_result = _kb.dispatch_once(
                     conn,
                     board=slug,
                     max_spawn=max_spawn,
@@ -1304,6 +1439,23 @@ class GatewayKanbanWatchersMixin:
                     max_in_progress_per_profile=max_in_progress_per_profile,
                     reconcile_orphans=reconcile_orphans,
                 )
+                try:
+                    from hermes_cli.kanban_board_incidents import scan_board_incidents
+
+                    scan_board_incidents(
+                        conn,
+                        board=slug,
+                        adaptive_config=adaptive_supervisor_config,
+                        failure_limit=failure_limit,
+                    )
+                except Exception:
+                    # Escalation is additive and fail-closed: never interrupt
+                    # the dispatcher or bypass a gate because alerting failed.
+                    logger.exception(
+                        "kanban board escalation [%s]: scan failed",
+                        slug,
+                    )
+                return dispatch_result
             except sqlite3.DatabaseError as exc:
                 if _is_corrupt_board_db_error(exc):
                     disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())

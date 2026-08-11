@@ -120,6 +120,28 @@ def test_lifecycle_serialized_raises_typed_contention(tmp_path, monkeypatch):
     assert result == ["refused"]
 
 
+def test_service_owner_does_not_sigusr1_target_while_holding_lifecycle_lock(
+    tmp_path, monkeypatch
+):
+    """The service owner uses signed SIGTERM instead of deadlocking on SIGUSR1."""
+    from hermes_cli import gateway
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(gateway, "_is_pid_ancestor_of_current_process", lambda _pid: True)
+    monkeypatch.setattr(
+        gateway.os,
+        "kill",
+        lambda *_args: pytest.fail("SIGUSR1 must not be sent while lock is owned"),
+    )
+    lock = LifecycleLock(tmp_path / "gateway" / "lifecycle.lock")
+    assert lock.acquire()
+    try:
+        assert gateway._request_gateway_self_restart(12345) is False
+        assert gateway._graceful_restart_via_sigusr1(12345, 1.0) is False
+    finally:
+        lock.release()
+
+
 def test_gateway_restart_contention_exits_nonzero(monkeypatch, tmp_path):
     from hermes_cli import gateway
 

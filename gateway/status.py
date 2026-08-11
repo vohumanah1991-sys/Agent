@@ -1622,6 +1622,7 @@ def _consume_pid_marker_for_self(
     pid_field: str,
     start_time_field: str,
     ttl_s: int,
+    action: Optional[str],
 ) -> bool:
     record = _read_json_file(path)
     if not record:
@@ -1631,6 +1632,8 @@ def _consume_pid_marker_for_self(
         target_pid = int(record[pid_field])
         target_start_time = record.get(start_time_field)
         written_at = record.get("written_at") or ""
+        authorization_id = str(record["authorization_id"])
+        marker_action = str(record["action"])
     except (KeyError, TypeError, ValueError):
         try:
             path.unlink(missing_ok=True)
@@ -1685,6 +1688,20 @@ def _consume_pid_marker_for_self(
     else:
         matches = True
 
+    if matches:
+        try:
+            from gateway.lifecycle_provenance import consume_authorization
+
+            matches = consume_authorization(
+                authorization_id,
+                action=action or marker_action,
+                target_pid=our_pid,
+                target_start_token=our_start_time,
+                home=our_home,
+            ) is not None
+        except Exception:
+            matches = False
+
     try:
         path.unlink(missing_ok=True)
     except OSError:
@@ -1721,6 +1738,26 @@ def write_takeover_marker(
         )
         if target_start_time is _UNSET:
             target_start_time = _get_process_start_time(target_pid)
+        from gateway.lifecycle_provenance import (
+            handoff_authorization_to_process,
+            issue_authorization,
+        )
+        from hermes_cli.lifecycle_lock import LifecycleLock
+
+        lifecycle_lock = LifecycleLock(marker_home / "gateway" / "lifecycle.lock")
+        if not lifecycle_lock.acquire():
+            return False
+        try:
+            authorization = issue_authorization(
+                action="takeover",
+                target_pid=target_pid,
+                target_start_token=target_start_time,
+                actor="gateway --replace",
+                reason="replace existing gateway instance",
+                home=marker_home,
+            )
+        finally:
+            lifecycle_lock.release()
         record = {
             "target_pid": target_pid,
             "target_start_time": target_start_time,
@@ -1730,10 +1767,23 @@ def write_takeover_marker(
                 _canonical_hermes_home(_get_process_hermes_home())
             ),
             "written_at": _utc_now_iso(),
+            "authorization_id": authorization.authorization_id,
+            "action": "takeover",
         }
-        _write_json_file(_get_takeover_marker_path(marker_home), record)
+        takeover_path = _get_takeover_marker_path(marker_home)
+        _write_json_file(takeover_path, record)
+        handoff_authorization_to_process(
+            authorization.authorization_id,
+            target_pid,
+            home=marker_home,
+            extra_paths=(takeover_path,),
+        )
         return True
-    except (OSError, PermissionError):
+    except Exception:
+        try:
+            _get_takeover_marker_path(target_home).unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
 
 
@@ -1753,6 +1803,7 @@ def consume_takeover_marker_for_self() -> bool:
         pid_field="target_pid",
         start_time_field="target_start_time",
         ttl_s=_TAKEOVER_MARKER_TTL_S,
+        action="takeover",
     )
 
 
@@ -2064,7 +2115,13 @@ def _terminate_scoped_lock_owner_once(
         clear_takeover_marker(target_home)
 
 
-def write_planned_stop_marker(target_pid: int) -> bool:
+def write_planned_stop_marker(
+    target_pid: int,
+    *,
+    action: str = "stop",
+    actor: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> bool:
     """Record that ``target_pid`` is being stopped intentionally.
 
     The gateway exits non-zero for unexpected SIGTERM so service managers can
@@ -2073,15 +2130,49 @@ def write_planned_stop_marker(target_pid: int) -> bool:
     """
     try:
         target_start_time = _get_process_start_time(target_pid)
+        marker_home = _get_process_hermes_home()
+        from gateway.lifecycle_provenance import (
+            handoff_authorization_to_process,
+            issue_authorization,
+        )
+        from hermes_cli.lifecycle_lock import LifecycleLock
+
+        lifecycle_lock = LifecycleLock(marker_home / "gateway" / "lifecycle.lock")
+        if not lifecycle_lock.acquire():
+            return False
+        try:
+            authorization = issue_authorization(
+                action=action,
+                target_pid=target_pid,
+                target_start_token=target_start_time,
+                actor=actor or f"hermes gateway {action}",
+                reason=reason or f"intentional gateway {action}",
+                home=marker_home,
+            )
+        finally:
+            lifecycle_lock.release()
         record = {
             "target_pid": target_pid,
             "target_start_time": target_start_time,
             "stopper_pid": os.getpid(),
             "written_at": _utc_now_iso(),
+            "authorization_id": authorization.authorization_id,
+            "action": action,
         }
-        _write_json_file(_get_planned_stop_marker_path(), record)
+        planned_path = _get_planned_stop_marker_path()
+        _write_json_file(planned_path, record)
+        handoff_authorization_to_process(
+            authorization.authorization_id,
+            target_pid,
+            home=marker_home,
+            extra_paths=(planned_path,),
+        )
         return True
-    except (OSError, PermissionError):
+    except Exception:
+        try:
+            _get_planned_stop_marker_path().unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
 
 
@@ -2092,6 +2183,7 @@ def consume_planned_stop_marker_for_self() -> bool:
         pid_field="target_pid",
         start_time_field="target_start_time",
         ttl_s=_PLANNED_STOP_MARKER_TTL_S,
+        action=None,
     )
 
 
@@ -2122,6 +2214,8 @@ def planned_stop_marker_targets_self() -> bool:
         target_pid = int(record["target_pid"])
         target_start_time = record.get("target_start_time")
         written_at = record.get("written_at") or ""
+        authorization_id = str(record["authorization_id"])
+        marker_action = str(record["action"])
     except (KeyError, TypeError, ValueError):
         # Malformed marker can never match anyone — drop it.
         try:
@@ -2153,8 +2247,20 @@ def planned_stop_marker_targets_self() -> bool:
     # (the marker is short-lived under a 60s TTL, bounding reuse risk).
     our_start_time = _get_process_start_time(our_pid)
     if target_start_time is not None and our_start_time is not None:
-        return target_start_time == our_start_time
-    return True
+        if target_start_time != our_start_time:
+            return False
+    try:
+        from gateway.lifecycle_provenance import validate_authorization
+
+        return validate_authorization(
+            authorization_id,
+            action=marker_action,
+            target_pid=our_pid,
+            target_start_token=our_start_time,
+            home=_get_process_hermes_home(),
+        )
+    except Exception:
+        return False
 
 
 def clear_planned_stop_marker() -> None:

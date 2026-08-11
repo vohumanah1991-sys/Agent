@@ -28,6 +28,7 @@ through the board.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -286,16 +287,42 @@ def _goal_judge_available() -> bool:
     return client is not None and bool(model)
 
 
-def _goal_mode_handoff_rejection(task, evidence: str) -> Optional[str]:
-    """Return a rejection reason when a goal-mode terminal handoff is premature."""
+def _goal_mode_handoff_rejection(
+    task,
+    evidence: Optional[str] = None,
+    *,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    created_cards: Optional[list[str]] = None,
+) -> Optional[str]:
+    """Judge one card's scoped handoff using structured, redacted evidence."""
     if not task or not task.goal_mode or not _goal_judge_available():
         return None
+    handoff = {
+        "summary": redact_sensitive_text(
+            str(summary if summary is not None else evidence or ""), force=True
+        ),
+        "verification": (
+            {
+                str(key): redact_sensitive_text(str(value), force=True)
+                for key, value in metadata.items()
+            }
+            if isinstance(metadata, dict)
+            else {}
+        ),
+        "continuation_cards": [str(card) for card in (created_cards or [])],
+    }
     verdict = "done"
     reason = ""
     try:
         verdict, reason, _, _, _ = judge_goal(
-            goal=f"{task.title}\n\n{task.body or ''}".strip(),
-            last_response=evidence.strip(),
+            goal=(
+                "Evaluate only this card's scoped role and acceptance criteria; "
+                "do not require downstream implementation assigned to validated "
+                "continuation cards.\n\n"
+                f"{task.title}\n\n{task.body or ''}"
+            ).strip(),
+            last_response=json.dumps(handoff, sort_keys=True),
         )
     except Exception as judge_exc:
         # Keep the existing fail-open semantics: an unavailable/broken
@@ -306,6 +333,20 @@ def _goal_mode_handoff_rejection(task, evidence: str) -> Optional[str]:
             exc_info=True,
         )
     return reason if verdict != "done" else None
+
+
+def _record_goal_judge_rejection(kb, conn, task, rejection: str) -> int:
+    """Persist a stable rejection fingerprint and return its recurrence count."""
+    fingerprint = hashlib.sha256(
+        f"{task.id}\0{str(rejection).strip().lower()}".encode()
+    ).hexdigest()
+    return kb.record_completion_judge_rejection(
+        conn,
+        task.id,
+        reason=rejection,
+        fingerprint=fingerprint,
+        expected_run_id=_worker_run_id(task.id),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -787,11 +828,45 @@ def _handle_complete(args: dict, **kw) -> str:
             # Only enforce when a judge is actually reachable — see
             # _goal_judge_available for why an unavailable judge fails open.
             task = kb.get_task(conn, tid)
+            verified_cards = []
+            if created_cards:
+                verified_cards, phantom_cards = kb._verify_created_cards(
+                    conn, tid, created_cards
+                )
+                if phantom_cards:
+                    return tool_error(
+                        "kanban_complete blocked: continuation evidence includes "
+                        f"unverified task ids: {', '.join(phantom_cards)}."
+                    )
             rejection = _goal_mode_handoff_rejection(
                 task,
-                (summary or result or "").strip(),
+                summary=(summary or result or "").strip(),
+                metadata=metadata,
+                created_cards=verified_cards,
             )
             if rejection is not None:
+                recurrence = _record_goal_judge_rejection(kb, conn, task, rejection)
+                if recurrence >= 2:
+                    blocked = kb.block_task(
+                        conn,
+                        tid,
+                        reason=(
+                            "completion-judge-loop: identical completion "
+                            "rejection repeated; human review required"
+                        ),
+                        kind="needs_input",
+                        fingerprint=f"completion-judge:{tid}",
+                        expected_run_id=_worker_run_id(tid),
+                    )
+                    if blocked:
+                        return tool_error(
+                            "Completion judge repeated an identical rejection; task "
+                            "was blocked for human review without marking it complete."
+                        )
+                    return tool_error(
+                        "Completion judge repeated an identical rejection; the "
+                        "incident was persisted but task blocking lost its run CAS."
+                    )
                 return tool_error(
                     f"Goal completion rejected by judge: {rejection}. "
                     f"To proceed, either: (1) provide explicit acceptance "
@@ -907,6 +982,33 @@ def _handle_block(args: dict, **kw) -> str:
                     f"completion judge will evaluate it."
                 )
         try:
+            # Legacy workers used `review-required:` without naming a reviewer.
+            # Auto-routing that ambiguous sentinel leaves the implementer
+            # assigned and can dispatch the same profile as its own reviewer—or
+            # bypass an external/human gate. Park it as a visible human gate.
+            # New workers must call kanban_request_review with an explicit
+            # reviewer for autonomous same-card review.
+            if reason.lower().startswith("review-required:"):
+                ok = kb.block_task(
+                    conn,
+                    tid,
+                    reason=reason,
+                    kind="needs_input",
+                    expected_run_id=_worker_run_id(tid),
+                )
+                if not ok:
+                    return tool_error(
+                        "could not park legacy review block as a human gate "
+                        "(run state changed)"
+                    )
+                run = kb.latest_run(conn, tid)
+                return _ok(
+                    task_id=tid,
+                    run_id=run.id if run else None,
+                    status="blocked",
+                    block_kind="needs_input",
+                    legacy_review_requires_explicit_reviewer=True,
+                )
             supervisor_id = None
             if adaptive_config is not None and adaptive_board is not None:
                 from hermes_cli.kanban_supervisor import (
@@ -1007,8 +1109,34 @@ def _handle_request_review(args: dict, **kw) -> str:
         kb, conn = _connect(board=board)
         try:
             task = kb.get_task(conn, tid)
-            rejection = _goal_mode_handoff_rejection(task, summary)
+            rejection = _goal_mode_handoff_rejection(
+                task,
+                summary=summary,
+                metadata=metadata,
+            )
             if rejection is not None:
+                recurrence = _record_goal_judge_rejection(kb, conn, task, rejection)
+                if recurrence >= 2:
+                    blocked = kb.block_task(
+                        conn,
+                        tid,
+                        reason=(
+                            "completion-judge-loop: identical review handoff "
+                            "rejection repeated; human review required"
+                        ),
+                        kind="needs_input",
+                        fingerprint=f"completion-judge:{tid}",
+                        expected_run_id=_worker_run_id(tid),
+                    )
+                    if blocked:
+                        return tool_error(
+                            "Completion judge repeated an identical rejection; task "
+                            "was blocked for human review without bypassing review."
+                        )
+                    return tool_error(
+                        "Completion judge repeated an identical rejection; the "
+                        "incident was persisted but task blocking lost its run CAS."
+                    )
                 return tool_error(
                     f"Goal review handoff rejected by judge: {rejection}. "
                     "Provide acceptance evidence matching the card before "
