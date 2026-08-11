@@ -7015,6 +7015,7 @@ class TelegramAdapter(BasePlatformAdapter):
         "trust-domain": ("trusted-ops-add.sh", ["domain"], "✓ trusted domain",     True),
         "vip":          ("vip-add.sh",         ["email"],  "✓ marked VIP",         True),
         "vip-domain":   ("vip-add.sh",         ["domain"], "✓ marked VIP domain",  True),
+        "refresh":      ("refresh-all.sh",      [],         "↻ refresh started",     True),
     }
 
     async def _handle_gmail_triage_callback(
@@ -7094,7 +7095,8 @@ class TelegramAdapter(BasePlatformAdapter):
             )
 
         await query.answer(text=label)
-        if not success:
+        if not success or verb == "refresh":
+            # Refresh is repeatable and the overview button must remain intact.
             return
 
         user_display = getattr(query.from_user, "first_name", "User")
