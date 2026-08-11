@@ -180,6 +180,51 @@ class TestHostOpenAcrossSurfaces:
             ("on_session_open", {"session_id": unique, "platform": "gateway"})
         ]
 
+    @pytest.mark.parametrize(
+        ("boundary", "boundary_kwargs"),
+        [
+            (
+                "on_session_finalize",
+                {"session_id": "resume-after-finalize-r2", "platform": "gateway"},
+            ),
+            (
+                "on_session_reset",
+                {
+                    "session_id": "replacement-session-r2",
+                    "old_session_id": "resume-after-reset-r2",
+                    "platform": "cli",
+                },
+            ),
+        ],
+    )
+    def test_closed_session_id_can_be_opened_again(
+        self, monkeypatch, boundary, boundary_kwargs
+    ):
+        import hermes_cli.plugins as plugins_mod
+
+        session_id = boundary_kwargs.get("old_session_id") or boundary_kwargs["session_id"]
+        events: list[tuple[str, dict]] = []
+
+        class FakeManager:
+            def invoke_hook(self, name, **kwargs):
+                events.append((name, kwargs))
+                return []
+
+        monkeypatch.setattr(plugins_mod, "get_plugin_manager", lambda: FakeManager())
+        assert plugins_mod.notify_session_open(session_id, "discord") is True
+        assert plugins_mod.notify_session_open(session_id, "discord") is False
+
+        # Finalisers do not always report the same platform label used by the
+        # opener (for example a Discord session may finalise as "gateway").
+        plugins_mod.invoke_hook(boundary, **boundary_kwargs)
+
+        assert plugins_mod.notify_session_open(session_id, "discord") is True
+        assert [name for name, _kwargs in events] == [
+            "on_session_open",
+            boundary,
+            "on_session_open",
+        ]
+
     def test_tui_session_create_opens_before_deferred_agent_build(self, monkeypatch, tmp_path):
         from tui_gateway import server
 

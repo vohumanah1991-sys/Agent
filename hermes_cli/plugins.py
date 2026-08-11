@@ -2481,7 +2481,16 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> List[Any]:
 
     Returns a list of non-``None`` return values from plugin callbacks.
     """
-    return get_plugin_manager().invoke_hook(hook_name, **kwargs)
+    try:
+        return get_plugin_manager().invoke_hook(hook_name, **kwargs)
+    finally:
+        # Host-open idempotence is scoped to an ACTIVE lifecycle, not the
+        # process lifetime. Finalize/reset callbacks must observe the session
+        # before its key is released so the same durable ID can later resume.
+        if hook_name == "on_session_finalize":
+            _release_session_open(kwargs.get("session_id"))
+        elif hook_name == "on_session_reset":
+            _release_session_open(kwargs.get("old_session_id"))
 
 
 # Host-open calls can converge from more than one host seam (for example a
@@ -2493,11 +2502,24 @@ _session_open_lock = threading.RLock()
 _session_open_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
 
 
+def _release_session_open(session_id: object) -> bool:
+    """Release every host-surface key for one closed durable session."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _session_open_lock:
+        keys = [key for key in _session_open_seen if key[1] == sid]
+        for key in keys:
+            _session_open_seen.pop(key, None)
+    return bool(keys)
+
+
 def notify_session_open(session_id: object, platform: object) -> bool:
-    """Fire ``on_session_open`` once for a non-empty addressable session.
+    """Fire ``on_session_open`` once per active addressable-session lifecycle.
 
     Returns ``True`` only for the call that emitted the hook. Empty IDs fail
-    closed and repeated ``(platform, session_id)`` boundaries are no-ops.
+    closed and repeated active ``(platform, session_id)`` boundaries are
+    no-ops. Finalize/reset releases the old ID so it can later resume.
     """
     sid = str(session_id or "").strip()
     surface = str(platform or "unknown").strip() or "unknown"
