@@ -353,6 +353,7 @@ class LoadedPlugin:
     hooks_registered: List[str] = field(default_factory=list)
     middleware_registered: List[str] = field(default_factory=list)
     commands_registered: List[str] = field(default_factory=list)
+    terminal_backends_registered: List[str] = field(default_factory=list)
     enabled: bool = False
     error: Optional[str] = None
     # True for a bundled platform plugin recorded as a deferred (not-yet-
@@ -435,6 +436,25 @@ class PluginContext:
             return "default"
 
     # -- tool registration --------------------------------------------------
+
+    def register_terminal_backend(self, definition: Any) -> None:
+        """Register one standalone terminal-backend implementation.
+
+        Hermes keeps backend selection and lifecycle ownership. The plugin
+        supplies only an immutable definition and an environment factory.
+        """
+        from tools.environments.registry import terminal_backend_registry
+
+        plugin_id = self.manifest.key or self.manifest.name
+        terminal_backend_registry.register(definition, owner=plugin_id)
+        self._manager._plugin_terminal_backend_names.setdefault(plugin_id, set()).add(
+            definition.name
+        )
+        logger.debug(
+            "Plugin %s registered terminal backend: %s",
+            plugin_id,
+            getattr(definition, "name", "<invalid>"),
+        )
 
     def register_tool(
         self,
@@ -1315,6 +1335,7 @@ class PluginManager:
         self._middleware: Dict[str, List[Callable]] = {}
         self._plugin_tool_names: Set[str] = set()
         self._plugin_platform_names: Set[str] = set()
+        self._plugin_terminal_backend_names: Dict[str, Set[str]] = {}
         self._cli_commands: Dict[str, dict] = {}
         self._context_engine = None  # Set by a plugin via register_context_engine()
         self._plugin_commands: Dict[str, dict] = {}  # Slash commands registered by plugins
@@ -1347,16 +1368,27 @@ class PluginManager:
         """
         if self._discovered and not force:
             return
+        from tools.environments.registry import terminal_backend_registry
+
+        backend_snapshot = terminal_backend_registry.snapshot()
+        backend_tracking_snapshot = {
+            owner: set(names)
+            for owner, names in self._plugin_terminal_backend_names.items()
+        }
         if env_var_enabled("HERMES_SAFE_MODE"):
+            terminal_backend_registry.unregister_plugin_backends()
+            self._plugin_terminal_backend_names.clear()
             logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
             self._discovered = True
             return
         if force:
+            terminal_backend_registry.unregister_plugin_backends()
             self._plugins.clear()
             self._hooks.clear()
             self._middleware.clear()
             self._plugin_tool_names.clear()
             self._plugin_platform_names.clear()
+            self._plugin_terminal_backend_names.clear()
             self._cli_commands.clear()
             self._plugin_commands.clear()
             self._plugin_skills.clear()
@@ -1374,6 +1406,8 @@ class PluginManager:
         try:
             self._discover_and_load_inner()
         except BaseException:
+            terminal_backend_registry.restore(backend_snapshot)
+            self._plugin_terminal_backend_names = backend_tracking_snapshot
             self._discovered = False
             raise
 
@@ -1913,7 +1947,13 @@ class PluginManager:
             return
 
         from tools.registry import registry as _registry
+        from tools.environments.registry import terminal_backend_registry
+
         _plugin_id = manifest.key or manifest.name
+        _terminal_backends_before = terminal_backend_registry.snapshot_owner(_plugin_id)
+        _terminal_tracking_before = set(
+            self._plugin_terminal_backend_names.get(_plugin_id, set())
+        )
         _slug = _plugin_id.replace("/", "__").replace("-", "_")
         _registry.register_plugin_override_policy(
             f"{_NS_PARENT}.{_slug}",
@@ -1967,6 +2007,9 @@ class PluginManager:
                     c for c in self._plugin_commands
                     if self._plugin_commands[c].get("plugin") == manifest.name
                 ]
+                loaded.terminal_backends_registered = list(
+                    terminal_backend_registry.names_for_owner(_plugin_id)
+                )
                 loaded.enabled = True
                 logger.debug(
                     "  registered: %d tool(s), %d hook(s), %d middleware, %d slash command(s), %d CLI command(s)",
@@ -1981,6 +2024,14 @@ class PluginManager:
                 )
 
         except Exception as exc:
+            terminal_backend_registry.restore_owner(
+                _plugin_id,
+                _terminal_backends_before,
+            )
+            if _terminal_tracking_before:
+                self._plugin_terminal_backend_names[_plugin_id] = _terminal_tracking_before
+            else:
+                self._plugin_terminal_backend_names.pop(_plugin_id, None)
             loaded.error = str(exc)
             logger.warning(
                 "Failed to load plugin '%s': %s",
