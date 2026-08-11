@@ -39,11 +39,22 @@ class TestBackgroundTaskProfileScope:
             scope.return_value.__exit__ = mock.MagicMock(return_value=False)
             asyncio.run(
                 runner._run_background_task(
-                    prompt="test", source=source, task_id="bg_test"
+                    prompt="test",
+                    source=source,
+                    task_id="bg_test",
+                    parent_session_id="parent",
+                    parent_session_key="telegram:chat",
+                    reply_to_text="quote",
+                    reply_to_is_own_message=True,
                 )
             )
 
         scope.assert_called_once_with(Path("/fake/profile"))
         inner.assert_awaited_once()
+        forwarded = inner.await_args.kwargs
+        assert forwarded["parent_session_id"] == "parent"
+        assert forwarded["parent_session_key"] == "telegram:chat"
+        assert forwarded["reply_to_text"] == "quote"
+        assert forwarded["reply_to_is_own_message"] is True
 
 
