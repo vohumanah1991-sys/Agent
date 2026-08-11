@@ -296,6 +296,30 @@ class TestTerminalToolGatewayLifecycleGuard:
         assert result["exit_code"] == 1
         assert "Blocked" in result["error"]
 
+    @pytest.mark.parametrize("command", [
+        "hermes gateway restart",
+        "hermes update --yes",
+    ])
+    def test_gateway_session_identity_blocks_lifecycle_when_env_is_scrubbed(
+        self, monkeypatch, command
+    ):
+        """Gateway ContextVars remain authoritative when child env is scrubbed."""
+        import tools.terminal_tool as tt
+        from gateway.session_context import reset_session_vars, set_session_vars
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=False)
+        monkeypatch.setattr(
+            tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True}
+        )
+        tokens = set_session_vars(platform="telegram", session_key="gateway-chat")
+        try:
+            result = json.loads(tt.terminal_tool(command=command))
+        finally:
+            reset_session_vars()
+
+        assert result["exit_code"] == 1
+        assert "Blocked" in result["error"]
+
     def test_blocks_lifecycle_command_hidden_in_referenced_script(
         self, monkeypatch, tmp_path
     ):

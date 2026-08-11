@@ -61,6 +61,48 @@ def _redact_terminal_error_text(value: Any) -> str:
     return redact_sensitive_text("" if value is None else str(value), force=True)
 
 
+def _is_gateway_originated_terminal_session() -> bool:
+    """Return whether this terminal call belongs to a gateway turn.
+
+    ``_HERMES_GATEWAY`` identifies the long-lived gateway process, but child
+    environments may deliberately scrub that process environment.  Gateway
+    turns also carry their adapter platform in task-local session context, so
+    use that authoritative runtime identity as the fallback rather than adding
+    another user-configured environment switch.
+    """
+    if os.environ.get("_HERMES_GATEWAY") == "1":
+        return True
+    try:
+        from gateway.session_context import get_session_env
+
+        return bool(get_session_env("HERMES_SESSION_PLATFORM", "").strip())
+    except Exception:
+        return False
+
+
+def _is_hermes_self_update_command(command: str) -> bool:
+    """Detect a top-level ``hermes update`` invocation, not skill updates."""
+    try:
+        from cron.lifecycle_guard import _command_token_index, _iter_command_segments
+
+        for segment in _iter_command_segments(command):
+            index = _command_token_index(segment)
+            if index is None or Path(segment[index]).name.lower() not in {
+                "hermes", "hermes.exe"
+            }:
+                continue
+            args = segment[index + 1 :]
+            while args and args[0].startswith("-"):
+                option = args.pop(0)
+                if option in {"--profile", "-p"} and args:
+                    args.pop(0)
+            if args and args[0].lower() == "update":
+                return True
+    except Exception:
+        return False
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Global interrupt event: set by the agent when a user interrupt arrives.
 # The terminal tool polls this during command execution so it can kill
@@ -2765,19 +2807,28 @@ def terminal_tool(
 
         session_key = get_current_session_key(default="") or (task_id or "")
 
-        # Hard-block: gateway lifecycle commands (systemctl/launchctl/hermes
-        # restart|stop targeting hermes-gateway) must never run inside the
-        # gateway process itself. The restart would SIGTERM the gateway, which
-        # kills this very subprocess before it can complete — the service may
-        # never restart. This mirrors the `hermes gateway restart` guard in
-        # hermes_cli/gateway.py and the cron-path guard in hermes_cli/cron.py,
-        # but applies unconditionally (force=True cannot help here).
-        if os.environ.get("_HERMES_GATEWAY") == "1":
+        # Hard-block: gateway lifecycle and self-update commands must never run
+        # from a gateway-originated terminal turn. A lifecycle action can kill
+        # this subprocess before it completes; an update can replace the code
+        # beneath the running gateway. The task-local gateway platform remains
+        # available even when a child environment scrubs _HERMES_GATEWAY.
+        if _is_gateway_originated_terminal_session():
             from cron.lifecycle_guard import (
                 _MAX_REFERENCED_SCRIPT_BYTES,
                 contains_gateway_lifecycle_command_or_referenced_script,
                 contains_launchctl_submit_command,
             )
+            if _is_hermes_self_update_command(command):
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": (
+                        "Blocked: `hermes update` cannot run from a gateway-originated "
+                        "terminal session. Use the gateway's dedicated /update command "
+                        "or run the update from a separate shell."
+                    ),
+                    "status": "error",
+                }, ensure_ascii=False)
             if contains_launchctl_submit_command(command):
                 return json.dumps({
                     "output": "",
