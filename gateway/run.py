@@ -16044,14 +16044,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Plugin-registered slash commands
         if command:
             try:
-                from hermes_cli.plugins import get_plugin_command_handler
+                from hermes_cli.plugins import dispatch_plugin_command, get_plugin_command_handler
                 # Normalize underscores to hyphens so Telegram's underscored
                 # autocomplete form matches plugin commands registered with
                 # hyphens. See hermes_cli/commands.py:_build_telegram_menu.
                 plugin_handler = get_plugin_command_handler(command.replace("_", "-"))
                 if plugin_handler:
                     user_args = event.get_command_args().strip()
-                    result = plugin_handler(user_args)
+                    result = dispatch_plugin_command(
+                        get_plugin_manager(),
+                        command.replace("_", "-"),
+                        user_args,
+                        session_id=str(getattr(event, "session_id", "") or getattr(source, "session_id", "") or ""),
+                        platform=str(source.platform.value if getattr(source, "platform", None) else ""),
+                    )
                     if asyncio.iscoroutine(result):
                         result = await result
                     return str(result) if result else None

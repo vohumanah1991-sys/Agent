@@ -158,6 +158,11 @@ VALID_HOOKS: Set[str] = {
     "pre_api_request",
     "post_api_request",
     "api_request_error",
+    # Host-open lifecycle: fired once when a live addressable session is
+    # created/resumed and registered, BEFORE its first model turn. Distinct
+    # from on_session_start (which today means "turn activity begins") so a
+    # peer registration can exist while the session is idle (REM-304/306).
+    "on_session_open",
     "on_session_start",
     "on_session_end",
     "on_session_finalize",
@@ -2825,6 +2830,53 @@ def get_plugin_command_handler(name: str) -> Optional[Callable]:
     """Return the handler for a plugin-registered slash command, or ``None``."""
     entry = _ensure_plugins_discovered()._plugin_commands.get(name)
     return entry["handler"] if entry else None
+
+
+def dispatch_plugin_command(
+    manager,
+    name: str,
+    raw_args: str,
+    *,
+    session_id: Optional[str] = None,
+    platform: Optional[str] = None,
+    session_target: Any = None,
+) -> Any:
+    """Dispatch one plugin slash command with generic host context (REM-302/303).
+
+    Backwards-compatible public seam: legacy one-argument handlers
+    ``fn(raw_args)`` are called exactly as before (one positional arg, no
+    injected kwargs). An opt-in handler that declares keyword-only
+    ``session_id``/``platform``/``session_target`` (or accepts ``**kwargs``)
+    receives the exact host context so it can bind its action to the invoking
+    session. The wrapper inspects the handler signature once and passes
+    context ONLY when the handler accepts it — a legacy handler never sees an
+    unexpected keyword.
+
+    Returns the handler's resolved result (async handlers awaited per
+    ``resolve_plugin_command_result``) or ``None`` for an unknown command.
+    """
+    entry = manager._plugin_commands.get(name) if hasattr(manager, "_plugin_commands") else None
+    if entry is None:
+        return None
+    handler = entry["handler"]
+
+    # Inspect the handler's accepted keyword names.
+    try:
+        sig = inspect.signature(handler)
+        params = sig.parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    context_kwargs: Dict[str, Any] = {}
+    if accepts_kwargs or "session_id" in params:
+        context_kwargs["session_id"] = session_id
+    if accepts_kwargs or "platform" in params:
+        context_kwargs["platform"] = platform
+    if accepts_kwargs or "session_target" in params:
+        context_kwargs["session_target"] = session_target
+
+    result = handler(raw_args, **context_kwargs) if context_kwargs else handler(raw_args)
+    return resolve_plugin_command_result(result)
 
 
 _PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS = 30.0

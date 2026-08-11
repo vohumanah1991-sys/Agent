@@ -188,13 +188,13 @@ When you upgrade to a version of Hermes that has opt-in plugins (config schema v
 
 ## Available hooks
 
-Plugins can register the 24 lifecycle events currently accepted by `hermes_cli.plugins.VALID_HOOKS`. The **[Event Hooks catalog](/user-guide/features/hooks#shipped-plugin-hook-catalog)** is canonical for exact timing, return handling, payload fields, and privacy notes.
+Plugins can register the 25 lifecycle events currently accepted by `hermes_cli.plugins.VALID_HOOKS`. The **[Event Hooks catalog](/user-guide/features/hooks#shipped-plugin-hook-catalog)** is canonical for exact timing, return handling, payload fields, and privacy notes.
 
 | Descriptive category | Shipped hooks |
 |---|---|
 | **Directive/control** | `pre_tool_call`, `pre_llm_call`, `pre_verify`, `pre_gateway_dispatch` |
 | **Transform** | `transform_tool_result`, `transform_terminal_output`, `transform_llm_output` |
-| **Observer** | `post_tool_call`, `post_llm_call`, `pre_api_request`, `post_api_request`, `api_request_error`, `on_session_start`, `on_session_end`, `on_session_finalize`, `on_session_reset`, `on_skill_lifecycle`, `subagent_start`, `subagent_stop`, `pre_approval_request`, `post_approval_response`, `kanban_task_claimed`, `kanban_task_completed`, `kanban_task_blocked` |
+| **Observer** | `post_tool_call`, `post_llm_call`, `pre_api_request`, `post_api_request`, `api_request_error`, `on_session_start`, `on_session_open`, `on_session_end`, `on_session_finalize`, `on_session_reset`, `on_skill_lifecycle`, `subagent_start`, `subagent_stop`, `pre_approval_request`, `post_approval_response`, `kanban_task_claimed`, `kanban_task_completed`, `kanban_task_blocked` |
 
 These categories describe current behavior rather than defining future naming rules. Plugin middleware remains a separate registry/surface.
 ## Plugin types
@@ -371,5 +371,30 @@ Older Hermes builds without the `mode`/`target_session` parameters behave as
 before: CLI-only, busy sessions interrupted. Feature-detect by inspecting the
 signature if your plugin must support both.
 :::
+
+## Exact session context for slash commands
+
+Plugin slash commands registered with `ctx.register_command()` historically
+received only the raw argument string. Hermes now threads **exact host
+context** to handlers that opt in, while legacy one-argument handlers keep
+their exact old contract (no unexpected-keyword failures).
+
+A handler may declare any of these keyword-only parameters (or `**kwargs`) to
+receive the invoking session's context:
+
+```python
+def on_peer_name(raw: str, *, session_id: str | None = None, platform: str | None = None, session_target=None) -> str:
+    ...
+```
+
+- `session_id` — the exact host conversation id that invoked the command.
+- `platform` — the surface (`"cli"`, `"gateway"`, `"tui"`, ...).
+- `session_target` — an opaque host-owned routing token (set only where the
+  surface exposes one).
+
+The host inspects the handler signature once and passes context ONLY when the
+handler accepts it. A legacy `fn(raw_args)` handler is called exactly as
+before. This lets a plugin bind every command action to the invoking session
+instead of a process-global first peer.
 
 See the **[full guide](/developer-guide/plugins)** for handler contracts, schema format, hook behavior, error handling, and common mistakes.

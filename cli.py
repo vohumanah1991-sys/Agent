@@ -8317,11 +8317,13 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         flush_tool_summary()
         _cli_visible_print()
     
-    def _notify_session_boundary(self, event_type: str) -> None:
+    def _notify_session_boundary(self, event_type: str, old_session_id: Optional[str] = None) -> None:
         """Fire a session-boundary plugin hook (on_session_finalize or on_session_reset).
 
         Non-blocking — errors are caught and logged.  Safe to call from any
-        lifecycle point (shutdown, /new, /reset).
+        lifecycle point (shutdown, /new, /reset). ``old_session_id`` is
+        threaded through on_session_reset so plugins can finalise exactly the
+        rotated session (REM-307).
         """
         try:
             from hermes_cli.lifecycle import finalize_session, invoke_hook
@@ -8338,6 +8340,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             if event_type == "on_session_finalize":
                 finalize_session(**context)
             else:
+                context["old_session_id"] = old_session_id
                 invoke_hook(event_type, **context)
         except Exception:
             pass
@@ -8614,7 +8617,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                         )
             except Exception:
                 pass
-            self._notify_session_boundary("on_session_reset")
+            self._notify_session_boundary("on_session_reset", old_session_id=old_session_id)
 
         if not silent:
             if title:
@@ -10782,15 +10785,19 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             # Check for plugin-registered slash commands
             elif base_cmd.lstrip("/") in _get_plugin_cmd_handler_names():
                 from hermes_cli.plugins import (
+                    dispatch_plugin_command,
                     get_plugin_command_handler,
-                    resolve_plugin_command_result,
                 )
                 plugin_handler = get_plugin_command_handler(base_cmd.lstrip("/"))
                 if plugin_handler:
                     user_args = cmd_original[len(base_cmd):].strip()
                     try:
-                        result = resolve_plugin_command_result(
-                            plugin_handler(user_args)
+                        result = dispatch_plugin_command(
+                            get_plugin_manager(),
+                            base_cmd.lstrip("/"),
+                            user_args,
+                            session_id=str(getattr(self, "session_id", "") or ""),
+                            platform=str(getattr(self, "platform", None) or "cli"),
                         )
                         if result:
                             _cprint(str(result))
@@ -15345,6 +15352,19 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         """Run the interactive CLI loop with persistent input at bottom."""
         if not self._claim_active_session("cli"):
             return
+
+        # Host-open lifecycle (REM-304/306): the session is live and
+        # addressable; fire on_session_open so plugins can register a peer
+        # BEFORE the first model turn. Distinct from on_session_start.
+        try:
+            from hermes_cli.plugins import invoke_hook
+            invoke_hook(
+                "on_session_open",
+                session_id=str(getattr(self, "session_id", "") or ""),
+                platform="cli",
+            )
+        except Exception:
+            pass
 
         # Detect light/dark terminal mode now (before pt grabs the tty).
         # Caches the result so subsequent _hex_to_ansi / style calls
