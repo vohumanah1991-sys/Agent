@@ -9,11 +9,22 @@ volume when a runtime install is unavoidable.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import pytest
 
 import plugins.platforms.photon.sidecar_paths as sidecar_paths
+
+
+def test_mirror_includes_every_direct_local_mjs_import() -> None:
+    """A read-only install must not omit a module loaded by ``index.mjs``."""
+    index = sidecar_paths.SOURCE_SIDECAR_DIR / "index.mjs"
+    direct_imports = set(
+        re.findall(r'from\s+["\']\./([^"\']+\.mjs)["\']', index.read_text())
+    )
+
+    assert direct_imports <= set(sidecar_paths._MIRROR_FILES)
 
 
 def _seed_source(source: Path, *, with_node_modules: bool = False) -> None:
@@ -74,6 +85,12 @@ def test_mirror_refresh_updates_changed_files_and_keeps_node_modules(
     _freeze_writability(monkeypatch, writable=False)
 
     mirror = sidecar_paths.resolve_sidecar_dir(source)
+    assert (mirror / "send-format.mjs").read_text(
+        encoding="utf-8"
+    ) == "// send-format.mjs\n"
+    assert (mirror / "stream-staleness.mjs").read_text(
+        encoding="utf-8"
+    ) == "// stream-staleness.mjs\n"
     # Simulate a completed npm install in the mirror.
     (mirror / "node_modules").mkdir()
     (mirror / "node_modules" / "installed.txt").write_text("x", encoding="utf-8")
