@@ -14077,6 +14077,60 @@ def test_notification_poller_delivers_completion(monkeypatch):
             process_registry.completion_queue.get_nowait()
 
 
+def test_desktop_cron_delivery_is_queued_to_its_live_session(monkeypatch):
+    """Cron reports are injected only through the desktop session's idle poller."""
+    import queue as _queue_mod
+
+    from tools.process_registry import process_registry
+
+    session = _session(source="desktop", session_key="desktop-cron-session")
+    isolated_queue: _queue_mod.Queue = _queue_mod.Queue()
+    delivered = []
+    emitted = []
+    stop = threading.Event()
+    stop.set()
+
+    server._sessions["sid-desktop-cron"] = session
+    monkeypatch.setattr(process_registry, "completion_queue", isolated_queue)
+    monkeypatch.setattr(server, "_get_db", lambda: None)
+    monkeypatch.setattr(server, "_emit", lambda *args, **_kwargs: emitted.append(args))
+
+    def _deliver(_rid, sid, current_session, text, **kwargs):
+        delivered.append((sid, current_session, text, kwargs))
+        current_session["running"] = False
+
+    monkeypatch.setattr(server, "_run_prompt_submit", _deliver)
+
+    try:
+        assert server.queue_desktop_cron_delivery(
+            session_key="desktop-cron-session",
+            job_id="cron-123",
+            job_name="daily report",
+            content="report body",
+        )
+        queued = isolated_queue.queue[0]
+        assert queued["type"] == "cron_delivery"
+        assert queued["session_key"] == "desktop-cron-session"
+        assert queued["job_id"] == "cron-123"
+
+        server._notification_poller_loop(stop, "sid-desktop-cron", session)
+
+        assert len(delivered) == 1
+        sid, current_session, text, kwargs = delivered[0]
+        assert sid == "sid-desktop-cron"
+        assert current_session is session
+        assert "<cron-report>\nreport body\n</cron-report>" in text
+        assert kwargs == {
+            "display_kind": "cron_delivery",
+            "display_metadata": {"job_id": "cron-123", "job_name": "daily report"},
+        }
+        assert any(call[0] == "status.update" for call in emitted)
+    finally:
+        server._sessions.pop("sid-desktop-cron", None)
+        while not isolated_queue.empty():
+            isolated_queue.get_nowait()
+
+
 def test_notification_poller_skips_consumed(monkeypatch):
     """Already-consumed completions are not dispatched by the poller."""
     import queue as _queue_mod
