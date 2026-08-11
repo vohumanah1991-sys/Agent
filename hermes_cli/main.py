@@ -9214,10 +9214,17 @@ def cmd_update(args):
         UpdateLock,
         describe_holder,
     )
+    from hermes_cli.lifecycle_lock import LifecycleLock
 
+    _lifecycle_lock = LifecycleLock()
+    if not _lifecycle_lock.acquire():
+        print("Refusing update: another Hermes lifecycle operation is active")
+        _finalize_update_output(_update_io_state)
+        sys.exit(UPDATE_EXIT_CONCURRENT)
     _update_lock = UpdateLock()
     if not _update_lock.acquire():
         print(describe_holder(_update_lock.holder))
+        _lifecycle_lock.release()
         _finalize_update_output(_update_io_state)
         sys.exit(UPDATE_EXIT_CONCURRENT)
 
@@ -9225,6 +9232,7 @@ def cmd_update(args):
         _cmd_update_impl(args, gateway_mode=gateway_mode)
     finally:
         _update_lock.release()
+        _lifecycle_lock.release()
         _finalize_update_output(_update_io_state)
 
 

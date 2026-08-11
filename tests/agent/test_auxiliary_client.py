@@ -4743,3 +4743,79 @@ class TestFastModelTier:
             _FAST_MODEL_TASKS
         )
         assert not overlap
+
+
+class TestConfiguredFallbackChainDeadline:
+    def test_sync_candidates_share_one_monotonic_timeout_budget(self, monkeypatch):
+        """A timed-out first candidate cannot reset the full task budget."""
+        from agent import auxiliary_client as ac
+
+        now = [100.0]
+        seen = []
+
+        def chain(_task, _failed, **kwargs):
+            excluded = kwargs.get("excluded_indices", set())
+            if 0 not in excluded:
+                return object(), "first", "fallback_chain[0](first)"
+            if 1 not in excluded:
+                return object(), "second", "fallback_chain[1](second)"
+            return None, None, ""
+
+        def candidate(*_args, **kwargs):
+            seen.append(kwargs["effective_timeout"])
+            if len(seen) == 1:
+                now[0] += 7.0
+                raise TimeoutError("first candidate timed out")
+            return "second-response"
+
+        monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(ac, "_try_configured_fallback_chain", chain)
+        monkeypatch.setattr(ac, "_call_fallback_candidate_sync", candidate)
+
+        result = ac._call_configured_chain_sync(
+            task="compression", failed_provider="primary", failed_model=None,
+            reason="timeout", messages=[], temperature=None, max_tokens=None,
+            tools=None, effective_timeout=10.0, effective_extra_body={},
+            reasoning_config=None,
+        )
+
+        assert result == "second-response"
+        assert seen == [10.0, 3.0]
+
+    @pytest.mark.asyncio
+    async def test_async_candidates_share_one_monotonic_timeout_budget(self, monkeypatch):
+        """The async configured chain has the same aggregate deadline."""
+        from agent import auxiliary_client as ac
+
+        now = [100.0]
+        seen = []
+
+        def chain(_task, _failed, **kwargs):
+            excluded = kwargs.get("excluded_indices", set())
+            if 0 not in excluded:
+                return object(), "first", "fallback_chain[0](first)"
+            if 1 not in excluded:
+                return object(), "second", "fallback_chain[1](second)"
+            return None, None, ""
+
+        async def candidate(*_args, **kwargs):
+            seen.append(kwargs["effective_timeout"])
+            if len(seen) == 1:
+                now[0] += 7.0
+                raise TimeoutError("first candidate timed out")
+            return "second-response"
+
+        monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(ac, "_try_configured_fallback_chain", chain)
+        monkeypatch.setattr(ac, "_to_async_client", lambda client, model, **kwargs: (client, model))
+        monkeypatch.setattr(ac, "_call_fallback_candidate_async", candidate)
+
+        result = await ac._call_configured_chain_async(
+            task="compression", failed_provider="primary", failed_model=None,
+            reason="timeout", messages=[], temperature=None, max_tokens=None,
+            tools=None, effective_timeout=10.0, effective_extra_body={},
+            reasoning_config=None,
+        )
+
+        assert result == "second-response"
+        assert seen == [10.0, 3.0]

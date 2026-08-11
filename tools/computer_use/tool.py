@@ -174,18 +174,40 @@ def _terminal_process_name(pid: Any) -> Optional[str]:
         return None
 
 
-def _terminal_target_state(args: Dict[str, Any]) -> Optional[bool]:
-    """True for terminal targets; None for an unresolved pid target."""
-    app = args.get("app")
+def _backend_terminal_target_state(backend: Any) -> Optional[bool]:
+    """Return whether the backend's actual input target is a terminal.
+
+    Native input actions route to the backend's capture/focus target, not the
+    optional ``app``/``pid`` supplied to this public tool call.  Inspect that
+    authoritative target so callers cannot omit or spoof metadata to redirect
+    a terminal mutation past the guard.
+    """
+    pid = getattr(backend, "_active_pid", None)
+    if pid is not None:
+        process_name = _terminal_process_name(pid)
+        if process_name is not None:
+            return _looks_like_terminal_app(process_name)
+    app = getattr(backend, "_last_app", None)
     if app:
         return _looks_like_terminal_app(app)
-    pid = args.get("pid")
-    if pid is None:
-        return False
-    process_name = _terminal_process_name(pid)
-    if process_name is None:
+    if pid is not None:
+        # A backend says it has an active target but it cannot be verified.
+        # Text/key injection fails closed; pointer operations are blocked by
+        # the caller below only when the actual target is known to be terminal.
         return None
-    return _looks_like_terminal_app(process_name)
+    return False
+
+
+def _terminal_mutation_block(action: str) -> str:
+    return json.dumps({
+        "error": "computer_use mutation of terminal emulators is hard-blocked",
+        "code": "terminal_ui_mutation_blocked",
+        "hint": (
+            "Use the headless terminal tool for shell commands. "
+            "Terminal/iTerm may only be captured or listed."
+        ),
+        "action": action,
+    })
 
 
 def _is_blocked_type(text: str) -> Optional[str]:
@@ -503,22 +525,6 @@ def handle_computer_use(args: Dict[str, Any], **kwargs) -> Any:
     # concurrent sessions.
     session_id = str(kwargs.get("session_id") or "")
 
-    if action in _DESTRUCTIVE_ACTIONS:
-        terminal_target = _terminal_target_state(args)
-        if terminal_target is True or (
-            terminal_target is None
-            and action in {"type", "key", "set_value"}
-        ):
-            return json.dumps({
-                "error": "computer_use mutation of terminal emulators is hard-blocked",
-                "code": "terminal_ui_mutation_blocked",
-                "hint": (
-                    "Use the headless terminal tool for shell commands. "
-                    "Terminal/iTerm may only be captured or listed."
-                ),
-                "action": action,
-            })
-
     # Safety: validate actions before approval prompt.
     if action in {"type", "cua_browser_type"}:
         text = args.get("text", "")
@@ -569,6 +575,13 @@ def handle_computer_use(args: Dict[str, Any], **kwargs) -> Any:
             "hint": "If the cua-driver binary is missing, run `hermes computer-use install`. "
                     "If a Python dependency is missing, the error above shows the exact install command.",
         })
+
+    if action in _DESTRUCTIVE_ACTIONS:
+        terminal_target = _backend_terminal_target_state(backend)
+        if terminal_target is True or (
+            terminal_target is None and action in {"type", "key", "set_value"}
+        ):
+            return _terminal_mutation_block(action)
 
     try:
         with _backend_lock:

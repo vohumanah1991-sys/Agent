@@ -31,6 +31,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
 from gateway.config import coerce_systemd_watchdog_seconds, load_gateway_config
 from gateway.status import terminate_pid
+from hermes_cli.lifecycle_lock import lifecycle_serialized
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -4437,6 +4438,7 @@ def refresh_launchd_plist_if_needed() -> bool:
     return True
 
 
+@lifecycle_serialized("gateway service installation")
 def launchd_install(force: bool = False):
     plist_path = get_launchd_plist_path()
 
@@ -4478,6 +4480,7 @@ def launchd_install(force: bool = False):
     print(f"  tail -f {_dhh()}/logs/gateway.log  # View logs")
 
 
+@lifecycle_serialized("gateway service removal")
 def launchd_uninstall():
     plist_path = get_launchd_plist_path()
     label = get_launchd_label()
@@ -4494,6 +4497,7 @@ def launchd_uninstall():
     print("✓ Service uninstalled")
 
 
+@lifecycle_serialized("gateway service start")
 def launchd_start():
     plist_path = get_launchd_plist_path()
     label = get_launchd_label()
@@ -4552,6 +4556,7 @@ def launchd_start():
     _clear_launchd_unsupported_marker()
 
 
+@lifecycle_serialized("gateway service stop")
 def launchd_stop():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"
@@ -4635,6 +4640,7 @@ def _wait_for_gateway_exit(
     return True
 
 
+@lifecycle_serialized("gateway service restart")
 def launchd_restart():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"

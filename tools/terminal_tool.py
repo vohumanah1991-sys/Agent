@@ -83,24 +83,11 @@ def _is_gateway_originated_terminal_session() -> bool:
 def _is_hermes_self_update_command(command: str) -> bool:
     """Detect a top-level ``hermes update`` invocation, not skill updates."""
     try:
-        from cron.lifecycle_guard import _command_token_index, _iter_command_segments
+        from cron.lifecycle_guard import contains_hermes_update_command
 
-        for segment in _iter_command_segments(command):
-            index = _command_token_index(segment)
-            if index is None or Path(segment[index]).name.lower() not in {
-                "hermes", "hermes.exe"
-            }:
-                continue
-            args = segment[index + 1 :]
-            while args and args[0].startswith("-"):
-                option = args.pop(0)
-                if option in {"--profile", "-p"} and args:
-                    args.pop(0)
-            if args and args[0].lower() == "update":
-                return True
+        return contains_hermes_update_command(command)
     except Exception:
         return False
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -2816,19 +2803,9 @@ def terminal_tool(
             from cron.lifecycle_guard import (
                 _MAX_REFERENCED_SCRIPT_BYTES,
                 contains_gateway_lifecycle_command_or_referenced_script,
+                contains_hermes_update_command_or_referenced_script,
                 contains_launchctl_submit_command,
             )
-            if _is_hermes_self_update_command(command):
-                return json.dumps({
-                    "output": "",
-                    "exit_code": 1,
-                    "error": (
-                        "Blocked: `hermes update` cannot run from a gateway-originated "
-                        "terminal session. Run the update through an external trusted "
-                        "release process outside the gateway."
-                    ),
-                    "status": "error",
-                }, ensure_ascii=False)
             if contains_launchctl_submit_command(command):
                 return json.dumps({
                     "output": "",
@@ -2905,6 +2882,22 @@ def terminal_tool(
                 except Exception:
                     pass
                 return None
+
+            if contains_hermes_update_command_or_referenced_script(
+                command,
+                cwd=guard_cwd,
+                read_remote_script=_read_script_in_env,
+            ):
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": (
+                        "Blocked: `hermes update` cannot run from a gateway-originated "
+                        "terminal session. Run the update through an external trusted "
+                        "release process outside the gateway."
+                    ),
+                    "status": "error",
+                }, ensure_ascii=False)
 
             if contains_gateway_lifecycle_command_or_referenced_script(
                 command,

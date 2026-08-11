@@ -4936,6 +4936,7 @@ def _call_fallback_candidate_sync(
     effective_timeout: float,
     effective_extra_body: dict,
     reasoning_config: Optional[dict],
+    chain_deadline: Optional[float] = None,
 ) -> Optional[Any]:
     """Call one fallback candidate with stale-credential recovery.
 
@@ -4952,16 +4953,19 @@ def _call_fallback_candidate_sync(
     expired token), mark the provider unhealthy and return ``None`` so the
     caller can continue to the next fallback layer. Non-auth errors raise.
 
-    ``effective_timeout`` is the task-level deadline; a configured-chain
-    candidate with its own ``timeout`` entry gets that instead, so a
-    fallback tuned differently from the primary is allowed its own budget
-    (#62452).
+    ``effective_timeout`` is bounded by the configured chain's remaining
+    monotonic budget. A candidate-specific timeout may further reduce that
+    budget but may never reset or extend it.
     """
+    if chain_deadline is not None:
+        effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+    if effective_timeout <= 0:
+        return None
     fb_timeout = _fallback_entry_timeout(task, fb_label)
-    if fb_timeout is not None and fb_timeout != effective_timeout:
+    if fb_timeout is not None and fb_timeout < effective_timeout:
         logger.info(
-            "Auxiliary %s: %s using its configured timeout %.0fs "
-            "(task-level was %.0fs)",
+            "Auxiliary %s: %s capped at configured timeout %.0fs "
+            "(chain budget remaining %.0fs)",
             task or "call", fb_label, fb_timeout, effective_timeout,
         )
         effective_timeout = fb_timeout
@@ -4994,6 +4998,10 @@ def _call_fallback_candidate_sync(
             destination.provider, destination.base_url
         )
         if fb_provider not in {"auto", "", None} and _refresh_provider_credentials(fb_provider):
+            if chain_deadline is not None:
+                effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+            if effective_timeout <= 0:
+                return None
             retry_client, retry_model = _get_cached_client(
                 fb_provider,
                 destination.model,
@@ -5061,13 +5069,18 @@ async def _call_fallback_candidate_async(
     effective_timeout: float,
     effective_extra_body: dict,
     reasoning_config: Optional[dict],
+    chain_deadline: Optional[float] = None,
 ) -> Optional[Any]:
     """Async mirror of :func:`_call_fallback_candidate_sync`."""
+    if chain_deadline is not None:
+        effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+    if effective_timeout <= 0:
+        return None
     fb_timeout = _fallback_entry_timeout(task, fb_label)
-    if fb_timeout is not None and fb_timeout != effective_timeout:
+    if fb_timeout is not None and fb_timeout < effective_timeout:
         logger.info(
-            "Auxiliary %s: %s using its configured timeout %.0fs "
-            "(task-level was %.0fs)",
+            "Auxiliary %s: %s capped at configured timeout %.0fs "
+            "(chain budget remaining %.0fs)",
             task or "call", fb_label, fb_timeout, effective_timeout,
         )
         effective_timeout = fb_timeout
@@ -5100,6 +5113,10 @@ async def _call_fallback_candidate_async(
             destination.provider, destination.base_url
         )
         if fb_provider not in {"auto", "", None} and _refresh_provider_credentials(fb_provider):
+            if chain_deadline is not None:
+                effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+            if effective_timeout <= 0:
+                return None
             retry_client, retry_model = _get_cached_client(
                 fb_provider,
                 destination.model,
@@ -5206,7 +5223,12 @@ def _call_configured_chain_sync(
 ) -> Optional[Any]:
     """Exhaust a task's configured fallbacks in declaration order."""
     excluded: set[int] = set()
+    deadline = time.monotonic() + max(0.0, effective_timeout)
     while task:
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            logger.info("Auxiliary %s: configured fallback chain budget exhausted", task)
+            return None
         call_kwargs: Dict[str, Any] = {
             "reason": reason,
             "failed_model": failed_model,
@@ -5226,9 +5248,10 @@ def _call_configured_chain_sync(
                 fb_client, fb_model, fb_label,
                 task=task, messages=messages, temperature=temperature,
                 max_tokens=max_tokens, tools=tools,
-                effective_timeout=effective_timeout,
+                effective_timeout=remaining_timeout,
                 effective_extra_body=effective_extra_body,
                 reasoning_config=reasoning_config,
+                chain_deadline=deadline,
             )
         except Exception as exc:
             if not _is_candidate_fallback_error(exc):
@@ -5260,7 +5283,12 @@ async def _call_configured_chain_async(
 ) -> Optional[Any]:
     """Async mirror of :func:`_call_configured_chain_sync`."""
     excluded: set[int] = set()
+    deadline = time.monotonic() + max(0.0, effective_timeout)
     while task:
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            logger.info("Auxiliary %s (async): configured fallback chain budget exhausted", task)
+            return None
         call_kwargs: Dict[str, Any] = {
             "reason": reason,
             "failed_model": failed_model,
@@ -5283,9 +5311,10 @@ async def _call_configured_chain_async(
                 async_fb, async_fb_model or fb_model, fb_label,
                 task=task, messages=messages, temperature=temperature,
                 max_tokens=max_tokens, tools=tools,
-                effective_timeout=effective_timeout,
+                effective_timeout=remaining_timeout,
                 effective_extra_body=effective_extra_body,
                 reasoning_config=reasoning_config,
+                chain_deadline=deadline,
             )
         except Exception as exc:
             if not _is_candidate_fallback_error(exc):

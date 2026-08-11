@@ -183,18 +183,58 @@ class TestSafetyGuards:
     ):
         from tools.computer_use.tool import handle_computer_use
 
-        parsed = json.loads(handle_computer_use({
-            "action": action,
-            "app": "Terminal",
-            **payload,
-        }))
+        noop_backend._active_pid = 32647
+        with patch("tools.computer_use.tool._terminal_process_name", return_value="Terminal"):
+            parsed = json.loads(handle_computer_use({
+                "action": action,
+                "app": "Terminal",
+                **payload,
+            }))
 
         assert parsed["code"] == "terminal_ui_mutation_blocked"
         assert noop_backend.calls == []
 
+    @pytest.mark.parametrize("action,payload,caller_target", [
+        ("type", {"text": "echo bypass"}, {}),
+        ("key", {"keys": "return"}, {"app": "Google Chrome"}),
+        ("click", {"coordinate": [100, 100]}, {"pid": 999}),
+    ])
+    def test_terminal_ui_mutation_guard_uses_backend_target_not_caller_hints(
+        self, noop_backend, action, payload, caller_target
+    ):
+        from tools.computer_use.tool import handle_computer_use
+
+        noop_backend._active_pid = 32647
+        with patch("tools.computer_use.tool._terminal_process_name", return_value="Terminal"):
+            parsed = json.loads(handle_computer_use({
+                "action": action,
+                **caller_target,
+                **payload,
+            }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    def test_non_terminal_backend_target_is_not_blocked_by_spoofed_terminal_app(
+        self, noop_backend
+    ):
+        from tools.computer_use.tool import handle_computer_use
+
+        noop_backend._active_pid = 12345
+        with patch("tools.computer_use.tool._terminal_process_name", return_value="Google Chrome"):
+            parsed = json.loads(handle_computer_use({
+                "action": "type",
+                "app": "Terminal",
+                "text": "browser text",
+            }))
+
+        assert "error" not in parsed
+        assert any(call[0] == "type" for call in noop_backend.calls)
+
     def test_iterm_pid_target_is_hard_blocked(self, noop_backend):
         from tools.computer_use import tool as cu_tool
 
+        noop_backend._active_pid = 32647
         with patch.object(
             cu_tool,
             "_terminal_process_name",
@@ -212,6 +252,7 @@ class TestSafetyGuards:
     def test_unknown_pid_fails_closed_for_text_injection(self, noop_backend):
         from tools.computer_use import tool as cu_tool
 
+        noop_backend._active_pid = 999999
         with patch.object(cu_tool, "_terminal_process_name", return_value=None):
             parsed = json.loads(cu_tool.handle_computer_use({
                 "action": "key",
