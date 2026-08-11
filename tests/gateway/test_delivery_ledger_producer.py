@@ -122,6 +122,27 @@ class TestProducerHook:
         assert len(rows) == 1
         assert rows[0][1] == "failed"
 
+    @pytest.mark.asyncio
+    async def test_ack_is_not_retired_before_continuity_binding(self):
+        """A provider ACK without its durable binding must remain recoverable;
+        retiring the ledger row first creates a visible, unreplyable message."""
+        adapter = _Adapter()
+        event = _event()
+        event._continuity_event_key = "event-original"
+        event._continuity_owner_pid = 1
+        event._continuity_owner_started_at = 1
+        event._continuity_session_id = "sess-original"
+
+        with patch(
+            "gateway.message_continuity.create_binding",
+            side_effect=RuntimeError("simulated binding crash"),
+        ):
+            await _run(adapter, event)
+
+        rows = _rows()
+        assert len(rows) == 1
+        assert rows[0][1] == "attempting"
+
 
     @pytest.mark.asyncio
     async def test_slow_ledger_record_does_not_block_event_loop(self):

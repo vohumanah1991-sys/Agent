@@ -104,6 +104,8 @@ ADDITIVE_OBLIGATION_COLUMNS = {
     "source_event_key",
     "session_id",
     "transcript_message_row_id",
+    "profile_scope",
+    "owner_user_scope",
     "platform_message_id",
     "reply_anchor_message_id",
     "delivery_state",

@@ -80,6 +80,8 @@ def _add_obligation_columns(conn: sqlite3.Connection) -> None:
         "source_event_key": "TEXT",
         "session_id": "TEXT",
         "transcript_message_row_id": "INTEGER",
+        "profile_scope": "TEXT",
+        "owner_user_scope": "TEXT",
         "platform_message_id": "TEXT",
         "reply_anchor_message_id": "TEXT",
         "delivery_state": "TEXT",
