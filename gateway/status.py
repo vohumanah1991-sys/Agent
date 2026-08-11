@@ -1738,7 +1738,10 @@ def write_takeover_marker(
         )
         if target_start_time is _UNSET:
             target_start_time = _get_process_start_time(target_pid)
-        from gateway.lifecycle_provenance import issue_authorization
+        from gateway.lifecycle_provenance import (
+            handoff_authorization_to_process,
+            issue_authorization,
+        )
         from hermes_cli.lifecycle_lock import LifecycleLock
 
         lifecycle_lock = LifecycleLock(marker_home / "gateway" / "lifecycle.lock")
@@ -1767,9 +1770,20 @@ def write_takeover_marker(
             "authorization_id": authorization.authorization_id,
             "action": "takeover",
         }
-        _write_json_file(_get_takeover_marker_path(marker_home), record)
+        takeover_path = _get_takeover_marker_path(marker_home)
+        _write_json_file(takeover_path, record)
+        handoff_authorization_to_process(
+            authorization.authorization_id,
+            target_pid,
+            home=marker_home,
+            extra_paths=(takeover_path,),
+        )
         return True
-    except (OSError, PermissionError):
+    except Exception:
+        try:
+            _get_takeover_marker_path(target_home).unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
 
 
@@ -2117,7 +2131,10 @@ def write_planned_stop_marker(
     try:
         target_start_time = _get_process_start_time(target_pid)
         marker_home = _get_process_hermes_home()
-        from gateway.lifecycle_provenance import issue_authorization
+        from gateway.lifecycle_provenance import (
+            handoff_authorization_to_process,
+            issue_authorization,
+        )
         from hermes_cli.lifecycle_lock import LifecycleLock
 
         lifecycle_lock = LifecycleLock(marker_home / "gateway" / "lifecycle.lock")
@@ -2142,9 +2159,20 @@ def write_planned_stop_marker(
             "authorization_id": authorization.authorization_id,
             "action": action,
         }
-        _write_json_file(_get_planned_stop_marker_path(), record)
+        planned_path = _get_planned_stop_marker_path()
+        _write_json_file(planned_path, record)
+        handoff_authorization_to_process(
+            authorization.authorization_id,
+            target_pid,
+            home=marker_home,
+            extra_paths=(planned_path,),
+        )
         return True
-    except (OSError, PermissionError):
+    except Exception:
+        try:
+            _get_planned_stop_marker_path().unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
 
 

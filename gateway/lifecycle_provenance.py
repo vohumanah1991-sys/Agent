@@ -90,6 +90,88 @@ def incident_path(home: Optional[Path] = None) -> Path:
     return _home(home) / "state" / "gateway-lifecycle-incidents.jsonl"
 
 
+def _target_process_identity(target_pid: int) -> tuple[int, int]:
+    status_path = Path("/proc") / str(int(target_pid)) / "status"
+    try:
+        fields: dict[str, list[str]] = {}
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition(":")
+            if separator:
+                fields[key] = value.split()
+        return int(fields["Uid"][1]), int(fields["Gid"][1])
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise LifecycleAuthorizationError(
+            f"cannot resolve service identity for lifecycle target PID {target_pid}"
+        ) from exc
+
+
+def _path_owned_by(path: Path, uid: int, gid: int) -> bool:
+    metadata = path.stat()
+    return metadata.st_uid == uid and metadata.st_gid == gid
+
+
+def handoff_authorization_to_process(
+    authorization_id: str,
+    target_pid: int,
+    *,
+    home: Optional[Path] = None,
+    extra_paths: tuple[Path, ...] = (),
+) -> None:
+    """Hand a root-issued receipt to the non-root system-service identity.
+
+    System-scope systemd commands run as root while the unit normally runs as
+    ``User=...``. The root caller retains the lifecycle lock through signal
+    delivery, but the target must be able to traverse receipt directories, read
+    the HMAC key/receipt/marker, and own the lock for future in-band restarts.
+    Same-identity and non-Linux callers require no handoff.
+    """
+    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    uid, gid = _target_process_identity(target_pid)
+
+    root = _home(home)
+    pending = pending_receipt_path(authorization_id, root)
+    directories = {
+        root / "state",
+        _pending_dir(root).parent,
+        _pending_dir(root),
+        _consumed_dir(root),
+    }
+    files = {
+        key_path(root),
+        pending,
+        audit_path(root),
+        root / "gateway" / "lifecycle.lock",
+        *extra_paths,
+    }
+    try:
+        for path in directories:
+            if path.exists():
+                if path.is_symlink() or not path.is_dir():
+                    raise LifecycleAuthorizationError(
+                        f"refusing unsafe lifecycle directory handoff: {path.name}"
+                    )
+                os.chown(path, uid, gid, follow_symlinks=False)
+                path.chmod(0o700)
+        for path in files:
+            if path.exists():
+                if path.is_symlink() or not path.is_file():
+                    raise LifecycleAuthorizationError(
+                        f"refusing unsafe lifecycle file handoff: {path.name}"
+                    )
+                os.chown(path, uid, gid, follow_symlinks=False)
+                path.chmod(0o600)
+        for path in (key_path(root), pending):
+            if not _path_owned_by(path, uid, gid):
+                raise LifecycleAuthorizationError(
+                    f"lifecycle authorization ownership handoff failed for {path.name}"
+                )
+    except OSError as exc:
+        raise LifecycleAuthorizationError(
+            "could not hand lifecycle authorization to the system service user"
+        ) from exc
+
+
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 

@@ -10130,16 +10130,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             pass
 
-    async def _launch_detached_restart_command(self) -> None:
+    async def _launch_detached_restart_command(self) -> bool:
         import shutil
         import subprocess
 
         hermes_cmd = _resolve_hermes_bin()
         if not hermes_cmd:
             logger.error("Could not locate hermes binary for detached /restart")
-            return
+            return False
         if self._detached_restart_helper_started:
-            return
+            return True
         self._detached_restart_helper_started = True
 
         current_pid = os.getpid()
@@ -10283,7 +10283,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         error_field,
                         error_code,
                     )
-            return
+                    self._detached_restart_helper_started = False
+                    return False
+            return True
 
         cmd = " ".join(shlex.quote(part) for part in hermes_cmd)
         shell_cmd = (
@@ -10316,6 +10318,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 env=watcher_env,
                 start_new_session=True,
             )
+        return True
 
     def _launch_systemd_restart_shortcut(self) -> None:
         """Best-effort helper to bypass systemd's automatic restart delay.
@@ -10530,9 +10533,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if lifecycle_lock is not None:
                         lifecycle_lock.release()
                     try:
-                        await self._launch_detached_restart_command()
+                        helper_started = await self._launch_detached_restart_command()
                     except Exception as e:
+                        helper_started = False
                         logger.error("Failed to launch detached gateway restart helper: %s", e)
+                    if not helper_started:
+                        # The gateway is still healthy. Abort the restart and
+                        # reopen intake rather than stopping without any process
+                        # capable of bringing the service back.
+                        self._restart_requested = False
+                        self._restart_detached = False
+                        self._restart_via_service = False
+                        self._restart_task_started = False
+                        self._draining = False
+                        return
                 await asyncio.sleep(0.05)
                 await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
             finally:

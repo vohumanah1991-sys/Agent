@@ -166,8 +166,11 @@ def upsert_incident(
         ).fetchone()
         if (
             existing is not None
-            and existing["state"] == "acknowledged"
             and str(existing["material_hash"] or "") != material_hash
+            and (
+                existing["state"] == "acknowledged"
+                or existing["delivery_state"] == "sent"
+            )
         ):
             conn.execute(
                 "UPDATE kanban_board_incidents SET state = 'resolved', resolved_at = ? "

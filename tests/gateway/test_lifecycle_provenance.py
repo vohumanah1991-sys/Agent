@@ -221,3 +221,89 @@ def test_key_symlink_is_rejected(home: Path) -> None:
             )
     finally:
         lock.release()
+
+
+def test_root_issued_authorization_is_handed_to_service_identity(
+    home: Path, monkeypatch
+) -> None:
+    from gateway import lifecycle_provenance as lp
+    from hermes_cli.lifecycle_lock import LifecycleLock
+
+    lock = LifecycleLock(home / "gateway" / "lifecycle.lock")
+    assert lock.acquire()
+    authorization = lp.issue_authorization(
+        action="restart",
+        target_pid=31337,
+        target_start_token="target-token",
+        actor="root-service-command",
+        reason="system service restart",
+        home=home,
+    )
+    marker = home / ".gateway-planned-stop.json"
+    marker.write_text("{}", encoding="utf-8")
+    marker.chmod(0o600)
+
+    monkeypatch.setattr(lp.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        lp,
+        "_target_process_identity",
+        lambda _pid: (os.getuid(), os.getgid()),
+    )
+    lp.handoff_authorization_to_process(
+        authorization.authorization_id,
+        31337,
+        home=home,
+        extra_paths=(marker,),
+    )
+    lock.release()
+
+    for path in (
+        lp.key_path(home),
+        lp.pending_receipt_path(authorization.authorization_id, home),
+        marker,
+        home / "gateway" / "lifecycle.lock",
+    ):
+        assert path.stat().st_uid == os.getuid()
+        assert path.stat().st_gid == os.getgid()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_handoff_targets_distinct_system_service_uid(home: Path, monkeypatch) -> None:
+    from gateway import lifecycle_provenance as lp
+    from hermes_cli.lifecycle_lock import LifecycleLock
+
+    lock = LifecycleLock(home / "gateway" / "lifecycle.lock")
+    assert lock.acquire()
+    authorization = lp.issue_authorization(
+        action="stop",
+        target_pid=4242,
+        target_start_token="service-token",
+        actor="root-service-command",
+        reason="system service stop",
+        home=home,
+    )
+    marker = home / ".gateway-planned-stop.json"
+    marker.write_text("{}", encoding="utf-8")
+    calls: list[tuple[Path, int, int]] = []
+
+    monkeypatch.setattr(lp.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lp, "_target_process_identity", lambda _pid: (10501, 10502))
+    monkeypatch.setattr(lp, "_path_owned_by", lambda _path, _uid, _gid: True)
+    monkeypatch.setattr(
+        lp.os,
+        "chown",
+        lambda path, uid, gid, **_kwargs: calls.append((Path(path), uid, gid)),
+    )
+    lp.handoff_authorization_to_process(
+        authorization.authorization_id,
+        4242,
+        home=home,
+        extra_paths=(marker,),
+    )
+    lock.release()
+
+    handed_paths = {path for path, uid, gid in calls if (uid, gid) == (10501, 10502)}
+    assert lp.key_path(home) in handed_paths
+    assert lp.pending_receipt_path(authorization.authorization_id, home) in handed_paths
+    assert marker in handed_paths
+    assert home / "gateway" / "lifecycle.lock" in handed_paths

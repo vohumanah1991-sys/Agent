@@ -66,6 +66,54 @@ def test_incident_dedup_ack_resolve_and_reopen(conn) -> None:
     assert len(incidents.list_pending_delivery(conn)) == 1
 
 
+def test_delivered_incident_reopens_for_material_change(conn) -> None:
+    from hermes_cli import kanban_board_incidents as incidents
+
+    first = incidents.upsert_incident(
+        conn,
+        condition="input_gate",
+        stable_key="board-input",
+        material_key="task-a",
+        summary="one blocked task",
+        task_id="task-a",
+        run_id=1,
+        evidence={"task_ids": ["task-a"]},
+        now=100,
+    )
+    assert incidents.claim_delivery(conn, first.incident_id, now=101)
+    assert incidents.mark_delivered(conn, first.incident_id, now=102)
+
+    unchanged = incidents.upsert_incident(
+        conn,
+        condition="input_gate",
+        stable_key="board-input",
+        material_key="task-a",
+        summary="one blocked task",
+        task_id="task-a",
+        run_id=1,
+        evidence={"task_ids": ["task-a"]},
+        now=103,
+    )
+    assert unchanged.incident_id == first.incident_id
+    assert incidents.list_pending_delivery(conn) == []
+
+    changed = incidents.upsert_incident(
+        conn,
+        condition="input_gate",
+        stable_key="board-input",
+        material_key="task-a,task-b",
+        summary="two blocked tasks",
+        task_id=None,
+        run_id=None,
+        evidence={"task_ids": ["task-a", "task-b"]},
+        now=104,
+    )
+    assert changed.generation == 2
+    assert [item.incident_id for item in incidents.list_pending_delivery(conn)] == [
+        changed.incident_id
+    ]
+
+
 def test_acknowledged_snapshot_cannot_be_claimed_for_delivery(conn) -> None:
     from hermes_cli import kanban_board_incidents as incidents
 
