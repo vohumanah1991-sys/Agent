@@ -196,8 +196,10 @@ class TestAdmission:
         )
         mc.claim_event(key, **_dead_owner(), lease_expires_at=time.time() + 60)
         mc.mark_model_committed(key, transcript_user_row_id=1,
-                                transcript_assistant_row_id=2)
-        mc.stage_delivery(key, obligation_id="ob-1")
+                                transcript_assistant_row_id=2,
+                                owner_pid=999999999, owner_started_at=1)
+        mc.stage_delivery(key, obligation_id="ob-1",
+                          owner_pid=999999999, owner_started_at=1)
         mc.complete_event(key, **_dead_owner())
 
         key2, inserted = mc.admit_event(
@@ -423,7 +425,8 @@ class TestStateMachine:
             lease_expires_at=time.time() + 60,
         )
         ok = mc.mark_model_committed(
-            key, transcript_user_row_id=7, transcript_assistant_row_id=8
+            key, transcript_user_row_id=7, transcript_assistant_row_id=8,
+            owner_pid=111, owner_started_at=1,
         )
         assert ok is True
         row = mc.get_event(key)
@@ -441,9 +444,11 @@ class TestStateMachine:
             lease_expires_at=time.time() + 60,
         )
         assert mc.mark_model_committed(
-            key, transcript_user_row_id=7, transcript_assistant_row_id=8
+            key, transcript_user_row_id=7, transcript_assistant_row_id=8,
+            owner_pid=111, owner_started_at=1,
         )
-        assert mc.stage_delivery(key, obligation_id="ob-1")
+        assert mc.stage_delivery(key, obligation_id="ob-1",
+                                owner_pid=111, owner_started_at=1)
         row = mc.get_event(key)
         assert row["state"] == "delivery_pending"
         # No path may reset a committed event back to accepted/claimed.
@@ -468,7 +473,7 @@ class TestStateMachine:
             key_a, owner_pid=111, owner_started_at=1,
             lease_expires_at=time.time() + 60,
         )
-        assert mc.mark_cancelled(key_a) is True
+        assert mc.mark_cancelled(key_a, owner_pid=111, owner_started_at=1) is True
         assert mc.get_event(key_a)["state"] == "cancelled"
         assert mc.get_event(key_b)["state"] == "accepted"  # sibling untouched
 
@@ -545,9 +550,11 @@ class TestCrashMatrix:
             lease_expires_at=time.time() + 60,
         )
         assert mc.mark_model_committed(
-            key, transcript_user_row_id=7, transcript_assistant_row_id=8
+            key, transcript_user_row_id=7, transcript_assistant_row_id=8,
+            owner_pid=999999999, owner_started_at=1,
         )
-        assert mc.stage_delivery(key, obligation_id="ob-1")
+        assert mc.stage_delivery(key, obligation_id="ob-1",
+                                owner_pid=999999999, owner_started_at=1)
         # The row must NOT come back as a replayable model turn.
         replayable = mc.sweep_recoverable(now=time.time())
         assert not any(r["event_key"] == key and r["state"] == "accepted"
@@ -568,10 +575,12 @@ class TestCrashMatrix:
             lease_expires_at=time.time() + 60,
         )
         assert mc.mark_model_committed(
-            key, transcript_user_row_id=7, transcript_assistant_row_id=8
+            key, transcript_user_row_id=7, transcript_assistant_row_id=8,
+            owner_pid=999999999, owner_started_at=1,
         )
-        assert mc.stage_delivery(key, obligation_id="ob-1")
-        assert mc.mark_ambiguous(key) is True
+        assert mc.stage_delivery(key, obligation_id="ob-1",
+                                owner_pid=999999999, owner_started_at=1)
+        assert mc.mark_ambiguous(key, owner_pid=999999999, owner_started_at=1) is True
         row = mc.get_event(key)
         assert row["state"] == "ambiguous"
         replayable = mc.sweep_recoverable(now=time.time())
@@ -589,9 +598,11 @@ class TestCrashMatrix:
             lease_expires_at=time.time() + 60,
         )
         assert mc.mark_model_committed(
-            key, transcript_user_row_id=7, transcript_assistant_row_id=8
+            key, transcript_user_row_id=7, transcript_assistant_row_id=8,
+            owner_pid=999999999, owner_started_at=1,
         )
-        assert mc.stage_delivery(key, obligation_id="ob-1")
+        assert mc.stage_delivery(key, obligation_id="ob-1",
+                                owner_pid=999999999, owner_started_at=1)
         binding_id = mc.create_binding(
             platform="telegram",
             chat_id="100",

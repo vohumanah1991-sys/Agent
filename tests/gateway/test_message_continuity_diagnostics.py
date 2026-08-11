@@ -89,9 +89,11 @@ class TestDiagnostics:
             lease_expires_at=time.time() + 60,
         )
         mc.mark_model_committed(key, transcript_user_row_id=7,
-                                transcript_assistant_row_id=8)
-        mc.stage_delivery(key, obligation_id="ob-1")
-        mc.mark_ambiguous(key)
+                                transcript_assistant_row_id=8,
+                                owner_pid=999999999, owner_started_at=1)
+        mc.stage_delivery(key, obligation_id="ob-1",
+                          owner_pid=999999999, owner_started_at=1)
+        mc.mark_ambiguous(key, owner_pid=999999999, owner_started_at=1)
 
         status_blob = str(mc.continuity_status())
         for forbidden in (

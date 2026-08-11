@@ -337,9 +337,11 @@ class TestRetentionAndTombstones:
             lease_expires_at=time.time() + 60,
         )
         mc.mark_model_committed(
-            key, transcript_user_row_id=7, transcript_assistant_row_id=8
+            key, transcript_user_row_id=7, transcript_assistant_row_id=8,
+            owner_pid=999999999, owner_started_at=1,
         )
-        mc.stage_delivery(key, obligation_id="ob-1")
+        mc.stage_delivery(key, obligation_id="ob-1",
+                          owner_pid=999999999, owner_started_at=1)
         mc.complete_event(key, owner_pid=999999999, owner_started_at=1)
 
         row = mc.get_event(key)
@@ -375,7 +377,7 @@ class TestRetentionAndTombstones:
             key, owner_pid=999999999, owner_started_at=1,
             lease_expires_at=time.time() + 60,
         )
-        mc.mark_cancelled(key)
+        mc.mark_cancelled(key, owner_pid=999999999, owner_started_at=1)
         row = mc.get_event(key)
         assert row["state"] == "cancelled"
         assert row["payload_json"] in (None, "")

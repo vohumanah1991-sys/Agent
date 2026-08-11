@@ -561,28 +561,39 @@ def release_event(event_key: str, *, owner_pid: int, owner_started_at: int) -> b
 def mark_model_committed(
     event_key: str,
     *,
-    transcript_user_row_id: int,
-    transcript_assistant_row_id: int,
+    owner_pid: int,
+    owner_started_at: int,
+    transcript_user_row_id: Optional[int],
+    transcript_assistant_row_id: Optional[int],
 ) -> bool:
     with _DB_LOCK, _transaction() as conn:
         cursor = conn.execute(
             """UPDATE gateway_inbound_events
                SET state='model_committed', transcript_user_row_id=?,
                    transcript_assistant_row_id=?, updated_at=?
-               WHERE event_key=? AND state='claimed'""",
-            (transcript_user_row_id, transcript_assistant_row_id, time.time(), event_key),
+               WHERE event_key=? AND state='claimed'
+                 AND owner_pid=? AND owner_started_at=?""",
+            (transcript_user_row_id, transcript_assistant_row_id, time.time(),
+             event_key, owner_pid, owner_started_at),
         )
         if cursor.rowcount:
             _record_diag(conn, "model-committed", event_key=event_key)
         return bool(cursor.rowcount)
 
 
-def stage_delivery(event_key: str, *, obligation_id: str) -> bool:
+def stage_delivery(
+    event_key: str,
+    *,
+    owner_pid: int,
+    owner_started_at: int,
+    obligation_id: str,
+) -> bool:
     with _DB_LOCK, _transaction() as conn:
         cursor = conn.execute(
             """UPDATE gateway_inbound_events SET state='delivery_pending', updated_at=?
-               WHERE event_key=? AND state='model_committed'""",
-            (time.time(), event_key),
+               WHERE event_key=? AND state='model_committed'
+                 AND owner_pid=? AND owner_started_at=?""",
+            (time.time(), event_key, owner_pid, owner_started_at),
         )
         if cursor.rowcount:
             _record_diag(conn, "delivery-pending", event_key=event_key)
@@ -603,7 +614,14 @@ def stage_delivery(event_key: str, *, obligation_id: str) -> bool:
         return bool(cursor.rowcount)
 
 
-def _terminal_update(event_key: str, state: str, error: Optional[str] = None) -> bool:
+def _terminal_update(
+    event_key: str,
+    state: str,
+    *,
+    owner_pid: Optional[int],
+    owner_started_at: Optional[int],
+    error: Optional[str] = None,
+) -> bool:
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         cursor = conn.execute(
@@ -611,8 +629,11 @@ def _terminal_update(event_key: str, state: str, error: Optional[str] = None) ->
                SET state=?, payload_json=NULL, owner_pid=NULL,
                    owner_started_at=NULL, lease_expires_at=NULL, updated_at=?,
                    completed_at=?, last_error_code=COALESCE(?, last_error_code)
-               WHERE event_key=? AND state NOT IN ('completed','cancelled','unrecoverable')""",
-            (state, now, now, error, event_key),
+               WHERE event_key=? AND state NOT IN ('completed','cancelled','unrecoverable')
+                 AND (owner_pid IS ? OR owner_pid=?)
+                 AND (owner_started_at IS ? OR owner_started_at=?)""",
+            (state, now, now, error, event_key,
+             owner_pid, owner_pid, owner_started_at, owner_started_at),
         )
         if cursor.rowcount and state == "unrecoverable":
             _record_diag(conn, "unrecoverable", event_key=event_key)
@@ -633,7 +654,8 @@ def complete_event(
                    payload_json=NULL, owner_pid=NULL, owner_started_at=NULL,
                    lease_expires_at=NULL, updated_at=?, completed_at=?
                    WHERE event_key=? AND state NOT IN
-                   ('completed','cancelled','unrecoverable')""",
+                   ('completed','cancelled','unrecoverable')
+                   AND owner_pid IS NULL AND owner_started_at IS NULL""",
                 (now, now, event_key),
             )
         else:
@@ -649,20 +671,39 @@ def complete_event(
         return bool(cursor.rowcount)
 
 
-def mark_cancelled(event_key: str) -> bool:
-    return _terminal_update(event_key, "cancelled")
+def mark_cancelled(
+    event_key: str, *, owner_pid: Optional[int], owner_started_at: Optional[int]
+) -> bool:
+    return _terminal_update(
+        event_key, "cancelled", owner_pid=owner_pid, owner_started_at=owner_started_at
+    )
 
 
-def mark_unrecoverable(event_key: str, reason: str = "unrecoverable") -> bool:
-    return _terminal_update(event_key, "unrecoverable", reason[:120])
+def mark_unrecoverable(
+    event_key: str,
+    *,
+    owner_pid: Optional[int],
+    owner_started_at: Optional[int],
+    reason: str = "unrecoverable",
+) -> bool:
+    return _terminal_update(
+        event_key, "unrecoverable", owner_pid=owner_pid,
+        owner_started_at=owner_started_at, error=reason[:120],
+    )
 
 
-def mark_ambiguous(event_key: str) -> bool:
+def mark_ambiguous(
+    event_key: str,
+    *,
+    owner_pid: int,
+    owner_started_at: int,
+) -> bool:
     with _DB_LOCK, _transaction() as conn:
         cursor = conn.execute(
             """UPDATE gateway_inbound_events SET state='ambiguous', updated_at=?
-               WHERE event_key=? AND state IN ('model_committed','delivery_pending')""",
-            (time.time(), event_key),
+               WHERE event_key=? AND state IN ('model_committed','delivery_pending')
+                 AND owner_pid=? AND owner_started_at=?""",
+            (time.time(), event_key, owner_pid, owner_started_at),
         )
         if cursor.rowcount:
             _record_diag(conn, "delivery-ambiguous", event_key=event_key)
@@ -725,6 +766,22 @@ def replay_payload(event_key: str):
     event = deserialize_event(json.loads(row["payload_json"]))
     setattr(event, "_hermes_journal_replay", True)
     return event
+
+
+def find_active_event(session_key: str) -> Optional[sqlite3.Row]:
+    """Return the newest non-terminal journaled event for a session, if any.
+
+    Used by the startup resume scheduler to skip sessions whose accepted
+    event is already journaled (the continuity sweep owns their replay), so
+    a journal-backed session never also receives a synthesized empty turn.
+    """
+    with _DB_LOCK, _transaction() as conn:
+        return conn.execute(
+            """SELECT * FROM gateway_inbound_events
+               WHERE session_key=? AND state IN ('accepted','claimed')
+               ORDER BY accepted_at DESC LIMIT 1""",
+            (session_key,),
+        ).fetchone()
 
 
 def resume_pending_deliveries(now: Optional[float] = None) -> List[Dict[str, Any]]:
