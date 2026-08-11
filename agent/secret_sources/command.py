@@ -158,44 +158,6 @@ def parse_secret_output(stdout: str, wanted_key: str) -> Optional[str]:
     return value
 
 
-# Env vars the helper child process actually needs.  We build a minimal
-# allowlisted env rather than copying all of os.environ (which, post-dotenv,
-# holds every provider credential) into the child — tighter blast radius if
-# the helper or anything it execs misbehaves.  HERMES_SECRET_KEY is added
-# dynamically below.
-_HELPER_ENV_ALLOWLIST = frozenset({
-    "PATH",
-    "HOME",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "SystemRoot",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "SHELL",
-    "LANG",
-    "LC_ALL",
-    "LC_MESSAGES",
-    "LC_CTYPE",
-    "XDG_CONFIG_HOME",
-    "XDG_RUNTIME_DIR",
-    "TERM",
-})
-
-
-def _helper_child_env(secret_key: str) -> Dict[str, str]:
-    """Build a minimal allowlisted environment for the helper child process."""
-    env: Dict[str, str] = {}
-    for key in _HELPER_ENV_ALLOWLIST:
-        val = os.environ.get(key)
-        if val is not None:
-            env[key] = val
-    if secret_key:
-        env["HERMES_SECRET_KEY"] = secret_key
-    return env
-
-
 def _run_helper(
     command: str,
     secret_key: str,
@@ -217,12 +179,18 @@ def _run_helper(
         )
         return None
 
-    env = _helper_child_env(secret_key)
     # User-configured secret-helper command: runs with the user's full shell
-    # env by design (it may need any credential to resolve the secret).
+    # env minus AI provider credentials (provider-scrub mode).  A hard
+    # allowlist is too restrictive — the helper may need SSH_AUTH_SOCK,
+    # DBUS_SESSION_BUS_ADDRESS, GPG, or other shell credentials — but AI
+    # provider API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.) must not
+    # leak into the child.
     from tools.environments.local import build_subprocess_env
-    env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
-    env["HERMES_SECRET_KEY"] = secret_key
+    env = build_subprocess_env(
+        scrub_secrets="provider", inherit_profile_home=False,
+    )
+    if secret_key:
+        env["HERMES_SECRET_KEY"] = secret_key
 
     try:
         proc = subprocess.Popen(  # noqa: S602 — command is the user's own config

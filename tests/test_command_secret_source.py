@@ -27,6 +27,7 @@ import stat
 import sys
 import time
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -177,64 +178,109 @@ def test_apply_dotenv_blob_sets_environ(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# _helper_child_env — allowlist-based subprocess env builder
+# build_subprocess_env("provider") — used by _run_helper to build a
+# provider-scrubbed but otherwise full-shell env for the user's helper.
 # ---------------------------------------------------------------------------
 
 
 class TestHelperChildEnv:
-    """Verify that ``_helper_child_env`` builds a minimal, allowlisted
-    environment for the command helper — it must carry only the explicitly
-    allowed env vars plus ``HERMES_SECRET_KEY`` and NOT leak any
-    credential-bearing vars from the host process."""
+    """Verify the env passed to the command helper via
+    ``build_subprocess_env(scrub_secrets="provider")`` — it must strip AI
+    provider credentials (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.) while
+    preserving the full user shell environment (SSH_AUTH_SOCK, DBUS,
+    locale, PATH, HOME, etc.) that a configured helper may need."""
 
-    def test_includes_allowlisted_keys(self):
-        from agent.secret_sources.command import (
-            _HELPER_ENV_ALLOWLIST, _helper_child_env,
-        )
-        allowed = sorted(_HELPER_ENV_ALLOWLIST)
-        env = _helper_child_env(secret_key="")
-        for key in allowed:
-            if key in os.environ:
-                assert key in env, (
-                    f"_helper_child_env dropped allowlisted var {key!r} "
-                    f"even though it's set in os.environ"
-                )
-
-    def test_sets_secret_key_when_provided(self):
-        from agent.secret_sources.command import _helper_child_env
-        env = _helper_child_env(secret_key="MY_SECRET_KEY")
-        assert env["HERMES_SECRET_KEY"] == "MY_SECRET_KEY"
-
-    def test_omits_secret_key_when_empty(self):
-        from agent.secret_sources.command import _helper_child_env
-        env = _helper_child_env(secret_key="")
-        assert "HERMES_SECRET_KEY" not in env
-
-    def test_does_not_leak_credential_vars(self, monkeypatch):
-        from agent.secret_sources.command import _helper_child_env
+    def test_strips_provider_credentials(self, monkeypatch):
+        from tools.environments.local import build_subprocess_env
         monkeypatch.setenv("OPENAI_API_KEY", "sk-leak-check")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-leak")
         monkeypatch.setenv("PATH", "/usr/bin")
         monkeypatch.setenv("HOME", "/home/test")
-        env = _helper_child_env(secret_key="")
+        env = build_subprocess_env(
+            scrub_secrets="provider", inherit_profile_home=False,
+        )
         assert "OPENAI_API_KEY" not in env
+        assert "ANTHROPIC_API_KEY" not in env
+        assert env["PATH"] == "/usr/bin"
+        assert env["HOME"] == "/home/test"
 
-    def test_missing_allowlisted_var_is_omitted(self, monkeypatch):
-        from agent.secret_sources.command import _helper_child_env
-        monkeypatch.delenv("TMPDIR", raising=False)
-        env = _helper_child_env(secret_key="")
-        assert "TMPDIR" not in env
-
-    def test_non_allowlisted_harmless_var_is_omitted(self, monkeypatch):
-        from agent.secret_sources.command import _helper_child_env
+    def test_preserves_shell_credentials(self, monkeypatch):
+        from tools.environments.local import build_subprocess_env
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/bus")
+        monkeypatch.setenv("GPG_TTY", "/dev/pts/1")
         monkeypatch.setenv("MY_CUSTOM_VAR", "hello")
-        env = _helper_child_env(secret_key="")
-        assert "MY_CUSTOM_VAR" not in env
+        env = build_subprocess_env(
+            scrub_secrets="provider", inherit_profile_home=False,
+        )
+        assert env["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock"
+        assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/bus"
+        assert env["GPG_TTY"] == "/dev/pts/1"
+        assert env["MY_CUSTOM_VAR"] == "hello"
 
-    def test_hostile_key_name_is_inert_data_in_helper_child_env(self):
-        from agent.secret_sources.command import _helper_child_env
+    def test_strips_hermes_internal_dynamic_secrets(self, monkeypatch):
+        from tools.environments.local import build_subprocess_env
+        monkeypatch.setenv("AUXILIARY_VISION_API_KEY", "sk-aux-leak")
+        monkeypatch.setenv("GATEWAY_RELAY_SECRET", "secret-leak")
+        monkeypatch.setenv("PATH", "/usr/bin")
+        env = build_subprocess_env(
+            scrub_secrets="provider", inherit_profile_home=False,
+        )
+        assert "AUXILIARY_VISION_API_KEY" not in env
+        assert "GATEWAY_RELAY_SECRET" not in env
+        assert env["PATH"] == "/usr/bin"
+
+    def test_strips_always_strip_keys(self, monkeypatch):
+        from tools.environments.local import build_subprocess_env
+        monkeypatch.setenv("GH_TOKEN", "ghp_leak")
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+        monkeypatch.setenv("PATH", "/usr/bin")
+        env = build_subprocess_env(
+            scrub_secrets="provider", inherit_profile_home=False,
+        )
+        assert "GH_TOKEN" not in env
+        assert "TELEGRAM_BOT_TOKEN" not in env
+        assert env["PATH"] == "/usr/bin"
+
+    def test_sets_secret_key_when_provided(self):
+        from agent.secret_sources.command import _run_helper, _is_windows
+        if _is_windows():
+            return
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.communicate.return_value = (b"K=val", b"")
+            mock_proc.returncode = 0
+            mock_popen.return_value = mock_proc
+            _run_helper("echo test", "MY_SECRET_KEY", 3.0, 1024 * 1024)
+            env = mock_popen.call_args[1]["env"]
+            assert env["HERMES_SECRET_KEY"] == "MY_SECRET_KEY"
+
+    def test_omits_secret_key_when_empty(self):
+        from agent.secret_sources.command import _run_helper, _is_windows
+        if _is_windows():
+            return
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.communicate.return_value = (b"K=val", b"")
+            mock_proc.returncode = 0
+            mock_popen.return_value = mock_proc
+            _run_helper("echo test", "", 3.0, 1024 * 1024)
+            env = mock_popen.call_args[1]["env"]
+            assert "HERMES_SECRET_KEY" not in env
+
+    def test_hostile_key_name_is_inert_data(self):
+        from agent.secret_sources.command import _run_helper, _is_windows
+        if _is_windows():
+            return
         hostile = '"; rm -rf /; echo "'
-        env = _helper_child_env(secret_key=hostile)
-        assert env["HERMES_SECRET_KEY"] == hostile
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.communicate.return_value = (b"K=val", b"")
+            mock_proc.returncode = 0
+            mock_popen.return_value = mock_proc
+            _run_helper("echo test", hostile, 3.0, 1024 * 1024)
+            env = mock_popen.call_args[1]["env"]
+            assert env["HERMES_SECRET_KEY"] == hostile
 
 
 @pytest.fixture(autouse=True)
