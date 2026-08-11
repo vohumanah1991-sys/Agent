@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -14,7 +15,12 @@ else:
     import fcntl
 
 
-_owned: dict[Path, tuple[object, int]] = {}
+_owned: dict[Path, tuple[object, int, int]] = {}
+_owned_lock = threading.Lock()
+
+
+class LifecycleContentionError(RuntimeError):
+    """Raised when another thread or process owns the lifecycle operation."""
 
 
 def _default_path() -> Path:
@@ -40,62 +46,70 @@ class LifecycleLock:
     def acquire(self) -> bool:
         if self._acquired:
             return True
-        owned = _owned.get(self.path)
-        if owned is not None:
-            _owned[self.path] = (owned[0], owned[1] + 1)
+        owner = threading.get_ident()
+        with _owned_lock:
+            owned = _owned.get(self.path)
+            if owned is not None:
+                handle, count, owning_thread = owned
+                if owning_thread != owner:
+                    return False
+                _owned[self.path] = (handle, count + 1, owner)
+                self._acquired = True
+                return True
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                handle = open(self.path, "a+", encoding="utf-8")
+                if os.name == "nt":  # pragma: no cover
+                    handle.seek(0)
+                    # msvcrt locks a byte range rather than a file descriptor;
+                    # seed that byte so a newly-created empty lock file is lockable.
+                    if not handle.read(1):
+                        handle.seek(0)
+                        handle.write("0")
+                        handle.flush()
+                    handle.seek(0)
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    except OSError:
+                        handle.close()
+                        return False
+                else:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        handle.close()
+                        return False
+            except OSError:
+                return False
+            _owned[self.path] = (handle, 1, owner)
             self._acquired = True
             return True
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(self.path, "a+", encoding="utf-8")
-            if os.name == "nt":  # pragma: no cover
-                handle.seek(0)
-                # msvcrt locks a byte range rather than a file descriptor;
-                # seed that byte so a newly-created empty lock file is lockable.
-                if not handle.read(1):
-                    handle.seek(0)
-                    handle.write("0")
-                    handle.flush()
-                handle.seek(0)
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    handle.close()
-                    return False
-            else:
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    handle.close()
-                    return False
-        except OSError:
-            return False
-        _owned[self.path] = (handle, 1)
-        self._acquired = True
-        return True
 
     def release(self) -> None:
         if not self._acquired:
             return
         self._acquired = False
-        owned = _owned.get(self.path)
-        if owned is None:
-            return
-        handle, count = owned
-        if count > 1:
-            _owned[self.path] = (handle, count - 1)
-            return
-        _owned.pop(self.path, None)
-        try:
-            if os.name == "nt":  # pragma: no cover
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            handle.close()
+        with _owned_lock:
+            owned = _owned.get(self.path)
+            if owned is None:
+                return
+            handle, count, owner = owned
+            if owner != threading.get_ident():
+                raise RuntimeError("lifecycle lock released by non-owner thread")
+            if count > 1:
+                _owned[self.path] = (handle, count - 1, owner)
+                return
+            _owned.pop(self.path, None)
+            try:
+                if os.name == "nt":  # pragma: no cover
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                handle.close()
 
     def __enter__(self) -> "LifecycleLock":
         if not self.acquire():
@@ -112,8 +126,9 @@ def lifecycle_serialized(operation: str):
         def wrapped(*args, **kwargs):
             lock = LifecycleLock()
             if not lock.acquire():
-                print(f"Refusing {operation}: another Hermes lifecycle operation is active")
-                return None
+                raise LifecycleContentionError(
+                    f"Refusing {operation}: another Hermes lifecycle operation is active"
+                )
             try:
                 return func(*args, **kwargs)
             finally:

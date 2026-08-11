@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import sys
+import threading
 from typing import Any, Dict, List, cast
 from unittest.mock import MagicMock, patch
 
@@ -230,6 +231,66 @@ class TestSafetyGuards:
 
         assert "error" not in parsed
         assert any(call[0] == "type" for call in noop_backend.calls)
+
+    def test_same_session_lock_prevents_capture_retarget_between_check_and_type(
+        self, monkeypatch
+    ):
+        """Target verification and native dispatch are one serialized operation."""
+        from tools.computer_use import tool as cu_tool
+        from tools.computer_use.backend import ActionResult, CaptureResult
+
+        checked = threading.Event()
+        release_check = threading.Event()
+        calls = []
+
+        class Backend:
+            _active_pid = 101
+            _last_app = "Google Chrome"
+
+            def type_text(self, text, **kwargs):
+                calls.append("type")
+                return ActionResult(ok=True, action="type")
+
+            def capture(self, **kwargs):
+                self._active_pid = 202
+                self._last_app = "Terminal"
+                calls.append("capture")
+                return CaptureResult(mode="ax", width=1, height=1)
+
+        backend = Backend()
+        original_state = cu_tool._backend_terminal_target_state
+
+        def pause_after_target_check(value):
+            state = original_state(value)
+            checked.set()
+            assert release_check.wait(timeout=2)
+            return state
+
+        monkeypatch.setattr(cu_tool, "_get_backend", lambda **kwargs: backend)
+        monkeypatch.setattr(cu_tool, "_backend_terminal_target_state", pause_after_target_check)
+        monkeypatch.setattr(
+            cu_tool, "_terminal_process_name",
+            lambda pid: "Google Chrome" if pid == 101 else "Terminal",
+        )
+
+        typing = threading.Thread(
+            target=lambda: cu_tool.handle_computer_use(
+                {"action": "type", "text": "safe"}, session_id="same-session"
+            )
+        )
+        retarget = threading.Thread(
+            target=lambda: cu_tool.handle_computer_use(
+                {"action": "capture", "mode": "ax"}, session_id="same-session"
+            )
+        )
+        typing.start()
+        assert checked.wait(timeout=2)
+        retarget.start()
+        release_check.set()
+        typing.join(timeout=2)
+        retarget.join(timeout=2)
+
+        assert calls == ["type", "capture"]
 
     def test_iterm_pid_target_is_hard_blocked(self, noop_backend):
         from tools.computer_use import tool as cu_tool

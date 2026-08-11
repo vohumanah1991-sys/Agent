@@ -3,11 +3,13 @@
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli.lifecycle_lock import LifecycleLock
+from hermes_cli.lifecycle_lock import LifecycleContentionError, LifecycleLock, lifecycle_serialized
 
 
 def test_lifecycle_lock_refuses_a_competing_subprocess_then_acquires(tmp_path):
@@ -71,3 +73,71 @@ def test_lifecycle_lock_is_reentrant_for_update_to_launchd_nesting(tmp_path):
     assert inner.acquire() is True
     inner.release()
     inner.release()
+
+
+def test_lifecycle_lock_refuses_a_competing_thread_but_allows_owner_nesting(tmp_path):
+    path = tmp_path / "gateway" / "lifecycle.lock"
+    owner = LifecycleLock(path)
+    assert owner.acquire() is True
+    result = []
+
+    contender = threading.Thread(
+        target=lambda: result.append(LifecycleLock(path).acquire())
+    )
+    contender.start()
+    contender.join(timeout=2)
+
+    assert result == [False]
+    nested = LifecycleLock(path)
+    assert nested.acquire() is True
+    nested.release()
+    owner.release()
+
+
+def test_lifecycle_serialized_raises_typed_contention(tmp_path, monkeypatch):
+    from hermes_cli import lifecycle_lock
+
+    path = tmp_path / "gateway" / "lifecycle.lock"
+    monkeypatch.setattr(lifecycle_lock, "_default_path", lambda: path)
+    owner = LifecycleLock(path)
+    assert owner.acquire() is True
+
+    @lifecycle_serialized("gateway service restart")
+    def restart():
+        raise AssertionError("must not run under contention")
+
+    result = []
+
+    def contender():
+        with pytest.raises(LifecycleContentionError):
+            restart()
+        result.append("refused")
+
+    thread = threading.Thread(target=contender)
+    thread.start()
+    thread.join(timeout=2)
+    owner.release()
+    assert result == ["refused"]
+
+
+def test_gateway_restart_contention_exits_nonzero(monkeypatch, tmp_path):
+    from hermes_cli import gateway
+
+    plist = tmp_path / "ai.hermes.gateway.plist"
+    plist.touch()
+    monkeypatch.setattr(gateway, "is_managed", lambda: False)
+    monkeypatch.setattr(gateway, "supports_systemd_services", lambda: False)
+    monkeypatch.setattr(gateway, "is_macos", lambda: True)
+    monkeypatch.setattr(gateway, "get_launchd_plist_path", lambda: plist)
+    monkeypatch.setattr(
+        gateway,
+        "launchd_restart",
+        lambda: (_ for _ in ()).throw(LifecycleContentionError("lifecycle busy")),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        gateway.gateway_command(
+            SimpleNamespace(gateway_command="restart", system=False, all=False)
+        )
+
+    assert exc_info.value.code == 1

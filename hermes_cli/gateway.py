@@ -31,7 +31,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
 from gateway.config import coerce_systemd_watchdog_seconds, load_gateway_config
 from gateway.status import terminate_pid
-from hermes_cli.lifecycle_lock import lifecycle_serialized
+from hermes_cli.lifecycle_lock import LifecycleContentionError, lifecycle_serialized
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -6871,6 +6871,9 @@ def gateway_command(args):
         # sudo. Same exit code as before — just gives the wizard a way to
         # intercept the same condition with friendlier guidance before the
         # error is raised.
+        print(str(e))
+        sys.exit(1)
+    except LifecycleContentionError as e:
         print(str(e))
         sys.exit(1)
 

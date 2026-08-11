@@ -576,17 +576,21 @@ def handle_computer_use(args: Dict[str, Any], **kwargs) -> Any:
                     "If a Python dependency is missing, the error above shows the exact install command.",
         })
 
-    if action in _DESTRUCTIVE_ACTIONS:
-        terminal_target = _backend_terminal_target_state(backend)
-        if terminal_target is True or (
-            terminal_target is None and action in {"type", "key", "set_value"}
-        ):
-            return _terminal_mutation_block(action)
-
     try:
         with _backend_lock:
             call_lock = _backend_call_locks.setdefault(session_id, threading.RLock())
         with call_lock:
+            # Capture/focus and native input share this lock. Inspect the
+            # backend target immediately before dispatch so another turn in
+            # the same session cannot retarget a safe app to Terminal between
+            # the check and a type/key/click operation.
+            if action in _DESTRUCTIVE_ACTIONS:
+                terminal_target = _backend_terminal_target_state(backend)
+                if terminal_target is True or (
+                    terminal_target is None
+                    and action in {"type", "key", "set_value"}
+                ):
+                    return _terminal_mutation_block(action)
             return _dispatch(backend, action, args)
     except Exception as e:
         logger.exception("computer_use %s failed", action)
