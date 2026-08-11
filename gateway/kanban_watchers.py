@@ -974,7 +974,7 @@ class GatewayKanbanWatchersMixin:
         propagated so the notifier rewinds and retries only missing parts.
         """
         from pathlib import Path as _Path
-        from gateway.platforms.base import BasePlatformAdapter
+        from gateway.platforms.base import BasePlatformAdapter, SendResult
         import hashlib
 
         # Test doubles and older third-party adapters may not expose the
@@ -990,9 +990,9 @@ class GatewayKanbanWatchersMixin:
             return f"artifact:{digest}"
 
         async def _record_artifact(key: str, result) -> None:
-            if getattr(result, "success", True) is False:
+            if not isinstance(result, SendResult) or result.success is not True:
                 raise RuntimeError(
-                    "adapter media send reported failure: "
+                    "adapter media send did not return a confirmed success: "
                     f"{getattr(result, 'error', None) or 'unknown error'}"
                 )
             await asyncio.to_thread(
@@ -1000,7 +1000,7 @@ class GatewayKanbanWatchersMixin:
                 sub,
                 event_id=event_id,
                 event_kind=event_kind,
-                message_id=getattr(result, "message_id", None),
+                message_id=result.message_id,
                 delivery_key=key,
                 board=board,
             )

@@ -3,6 +3,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 
 from gateway.config import Platform
 from gateway.kanban_watchers import (
@@ -87,6 +89,16 @@ class RetryingImageArtifactAdapter(RetryingArtifactAdapter):
         if len(self.images) == 2:
             return SendResult(success=False, error="second image rejected")
         return SendResult(success=True, message_id=f"image-{len(self.images)}")
+
+
+class InvalidArtifactResultAdapter(RetryingArtifactAdapter):
+    def __init__(self, invalid_result):
+        super().__init__()
+        self.invalid_result = invalid_result
+
+    async def send_document(self, chat_id, file_path, metadata=None, **kwargs):
+        self.documents.append(file_path)
+        return self.invalid_result
 
 
 class DisconnectedAdapters(dict):
@@ -345,6 +357,52 @@ def test_artifact_failure_rewinds_then_retries_without_duplicate_text(tmp_path, 
     artifact_keys = [key for key in receipts if key.startswith("artifact:")]
     assert len(artifact_keys) == 1
     assert receipts[artifact_keys[0]] == "document-2"
+
+
+@pytest.mark.parametrize("invalid_result", [None, object()])
+def test_artifact_missing_or_malformed_send_result_is_not_receipted(
+    tmp_path, monkeypatch, invalid_result,
+):
+    db_path = tmp_path / "invalid-artifact-result.db"
+    artifact = tmp_path / "deliverable.txt"
+    artifact.write_text("payload", encoding="utf-8")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="invalid artifact result", assignee="worker")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb.complete_task(conn, tid, summary="deliver artifact")
+        event_id = conn.execute(
+            "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'completed'",
+            (tid,),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE task_events SET payload = ? WHERE id = ?",
+            (json.dumps({"summary": "deliver artifact", "artifacts": [str(artifact)]}), event_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    adapter = InvalidArtifactResultAdapter(invalid_result)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    assert adapter.documents == [str(artifact), str(artifact)]
+    conn = kb.connect()
+    try:
+        assert len(kb.list_notify_subs(conn, tid)) == 1
+        artifact_receipts = conn.execute(
+            "SELECT COUNT(*) FROM kanban_notify_deliveries "
+            "WHERE task_id = ? AND delivery_key LIKE 'artifact:%'",
+            (tid,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert artifact_receipts == 0
 
 
 def test_image_artifact_retry_skips_individually_confirmed_image(tmp_path, monkeypatch):
