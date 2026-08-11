@@ -206,11 +206,12 @@ class TestGatewayClosedTarget:
 
 class TestGatewayInertControl:
     def test_internal_event_skips_command_routing(self, runner):
-        """The command-dispatch gate nulls commands for internal events."""
+        """Injected events are marked non_control; the host command gate
+        treats them as conversational only."""
         r = runner(gate=True)
         ok = run(r.inject_plugin_message("/approve", target_session=KEY, plugin_id="hermes-peer"))
         assert ok is True
         assert len(r._dispatched) == 1
-        # The forged event is marked internal; the host command gate (checked
-        # in _handle_message) treats internal events as conversational only.
-        assert r._dispatched[0].internal is True
+        event = r._dispatched[0]
+        assert event.internal is True
+        assert event.non_control is True  # the host command gate key

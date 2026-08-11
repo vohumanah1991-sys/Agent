@@ -8007,7 +8007,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return False
 
         text = content if role == "user" else f"[{role}] {content}"
-        event = MessageEvent(text=text, source=entry.origin, internal=True)
+        event = MessageEvent(text=text, source=entry.origin, internal=True, non_control=True)
 
         state = self._peek_session_state(target_session)
         busy = state is not None and state.turn.agent is not None
@@ -15525,11 +15525,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return None
 
         # Check for commands
-        # Plugin-injected internal events (peer messages) are conversational
-        # input only: they must never reach command dispatch (H-107
-        # inert-control guarantee — no slash commands, approvals or
-        # confirmation answers from peer text).
-        command = None if is_internal else event.get_command()
+        # Plugin-injected events (peer messages, marked non_control=True) are
+        # conversational input only: they must never reach command dispatch
+        # (H-107 inert-control guarantee — no slash commands, approvals or
+        # confirmation answers from peer text). All other internal events
+        # keep their existing behaviour. The `is True` test guards against
+        # mock/test objects that auto-create truthy attributes.
+        command = None if getattr(event, "non_control", False) is True else event.get_command()
 
         from hermes_cli.commands import (
             GATEWAY_KNOWN_COMMANDS,
