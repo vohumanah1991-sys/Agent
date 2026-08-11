@@ -44,6 +44,8 @@ from typing import Dict, Optional
 # Reuse the exact result shape the bitwarden source returns so
 # hermes_cli.env_loader can consume both providers identically.
 from agent.secret_sources.base import ErrorKind, SecretSource, get_source_environment
+from agent.secret_sources.base import ErrorKind, SecretSource
+from agent.secret_sources.base import get_source_environment
 from agent.secret_sources.bitwarden import FetchResult
 
 __all__ = [
@@ -193,6 +195,13 @@ def _run_helper(
         env = build_subprocess_env(
             scrub_secrets="provider", inherit_profile_home=False,
         )
+    # env by design (it may need any credential to resolve the secret).
+    source_env = get_source_environment()
+    if source_env is os.environ:
+        # Legacy single-profile startup intentionally preserves the existing
+        # helper contract, which may rely on the user's full environment.
+        from tools.environments.local import build_subprocess_env
+        env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
     else:
         # A multiplex profile must never inherit sibling secrets from the
         # process-global environment.  hydrate_profile_secret_sources seeds
@@ -200,6 +209,7 @@ def _run_helper(
         env = dict(source_env)
     if secret_key:
         env["HERMES_SECRET_KEY"] = secret_key
+    env["HERMES_SECRET_KEY"] = secret_key
 
     try:
         proc = subprocess.Popen(  # noqa: S602 — command is the user's own config
