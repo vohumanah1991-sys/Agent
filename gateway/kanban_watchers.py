@@ -1051,30 +1051,11 @@ class GatewayKanbanWatchersMixin:
         _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
         _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 
-        from urllib.parse import quote as _quote
-
-        # Partition images so they ride a single send_multiple_images call
-        # on platforms that support batch image uploads (Signal/Slack RPCs).
-        image_paths = [p for p in candidates if _Path(p).suffix.lower() in _IMAGE_EXTS]
-        other_paths = [p for p in candidates if _Path(p).suffix.lower() not in _IMAGE_EXTS]
-
-        if image_paths:
-            key = _delivery_key(image_paths)
-            delivered = await asyncio.to_thread(
-                self._kanban_delivery_recorded,
-                sub,
-                event_id=event_id,
-                delivery_key=key,
-                board=board,
-            )
-            if not delivered:
-                batch = [(f"file://{_quote(p)}", "") for p in image_paths]
-                result = await adapter.send_multiple_images(
-                    chat_id=chat_id, images=batch, metadata=metadata,
-                )
-                await _record_artifact(key, result)
-
-        for path in other_paths:
+        # Deliver each artifact through an operation that returns a concrete
+        # SendResult. ``send_multiple_images`` has a legacy void contract, may
+        # swallow per-item failures, and may split a batch into several sends.
+        # One receipt per path makes partial retries safe and auditable.
+        for path in candidates:
             key = _delivery_key([path])
             delivered = await asyncio.to_thread(
                 self._kanban_delivery_recorded,
@@ -1086,7 +1067,11 @@ class GatewayKanbanWatchersMixin:
             if delivered:
                 continue
             ext = _Path(path).suffix.lower()
-            if ext in _VIDEO_EXTS:
+            if ext in _IMAGE_EXTS:
+                result = await adapter.send_image_file(
+                    chat_id=chat_id, image_path=path, metadata=metadata,
+                )
+            elif ext in _VIDEO_EXTS:
                 result = await adapter.send_video(
                     chat_id=chat_id, video_path=path, metadata=metadata,
                 )

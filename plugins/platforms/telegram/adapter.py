@@ -1423,10 +1423,13 @@ class TelegramAdapter(BasePlatformAdapter):
         try:
             return await send_fn(**send_kwargs)
         except Exception as send_err:
-            if self._should_retry_without_dm_topic_reply_anchor(
-                send_err,
-                metadata,
-                reply_to_message_id,
+            if (
+                (metadata or {}).get("chat_type") == "dm"
+                and self._should_retry_without_dm_topic_reply_anchor(
+                    send_err,
+                    metadata,
+                    reply_to_message_id,
+                )
             ):
                 logger.warning(
                     "[%s] Reply target deleted for Telegram %s, "

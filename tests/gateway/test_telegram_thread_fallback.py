@@ -423,6 +423,7 @@ async def test_native_media_dm_topic_reply_not_found_retry_drops_thread_id(
         chat_id="123",
         **{path_kw: str(media_path)},
         metadata={
+            "chat_type": "dm",
             "thread_id": "20197",
             "telegram_dm_topic_reply_fallback": True,
             "telegram_reply_to_message_id": "462",
@@ -511,6 +512,38 @@ async def test_group_and_forum_media_never_fall_back_to_root(media_label):
 
 
 @pytest.mark.asyncio
+async def test_forum_media_stale_dm_flag_never_falls_back_to_root():
+    """A stale DM fallback flag cannot override a positively non-DM chat type."""
+    adapter = _make_adapter()
+    calls = []
+
+    async def failing_send(**kwargs):
+        calls.append(dict(kwargs))
+        raise FakeBadRequest("Message to be replied not found")
+
+    with pytest.raises(FakeBadRequest):
+        await adapter._send_with_dm_topic_reply_anchor_retry(
+            failing_send,
+            {
+                "chat_id": -100123,
+                "message_thread_id": 9799,
+                "reply_to_message_id": 42,
+            },
+            {
+                "thread_id": "9799",
+                "chat_type": "forum",
+                "telegram_dm_topic_reply_fallback": True,
+                "telegram_reply_to_message_id": "42",
+            },
+            42,
+            "document",
+        )
+
+    assert len(calls) == 1
+    assert calls[0]["message_thread_id"] == 9799
+
+
+@pytest.mark.asyncio
 async def test_animation_dm_topic_reply_not_found_retry_drops_thread_id():
     adapter = _make_adapter()
     call_log = []
@@ -527,6 +560,7 @@ async def test_animation_dm_topic_reply_not_found_retry_drops_thread_id():
         chat_id="123",
         animation_url="https://example.com/anim.gif",
         metadata={
+            "chat_type": "dm",
             "thread_id": "20197",
             "telegram_dm_topic_reply_fallback": True,
             "telegram_reply_to_message_id": "462",
@@ -560,6 +594,7 @@ async def test_media_group_dm_topic_reply_not_found_retry_drops_thread_id(tmp_pa
         chat_id="123",
         images=[(f"file://{image_path}", "caption")],
         metadata={
+            "chat_type": "dm",
             "thread_id": "20197",
             "telegram_dm_topic_reply_fallback": True,
             "telegram_reply_to_message_id": "462",
@@ -619,6 +654,7 @@ async def test_send_image_upload_dm_topic_reply_not_found_retry_drops_thread_id(
         chat_id="123",
         image_url="https://example.com/photo.png",
         metadata={
+            "chat_type": "dm",
             "thread_id": "20197",
             "telegram_dm_topic_reply_fallback": True,
             "telegram_reply_to_message_id": "462",

@@ -75,6 +75,20 @@ class RetryingArtifactAdapter:
         return SendResult(success=True, message_id="document-2")
 
 
+class RetryingImageArtifactAdapter(RetryingArtifactAdapter):
+    def __init__(self):
+        super().__init__()
+        self.images = []
+
+    async def send_image_file(self, chat_id, image_path, metadata=None, **kwargs):
+        from gateway.platforms.base import SendResult
+
+        self.images.append(image_path)
+        if len(self.images) == 2:
+            return SendResult(success=False, error="second image rejected")
+        return SendResult(success=True, message_id=f"image-{len(self.images)}")
+
+
 class DisconnectedAdapters(dict):
     """Expose a platform during collection, then simulate disconnect on get()."""
 
@@ -331,6 +345,52 @@ def test_artifact_failure_rewinds_then_retries_without_duplicate_text(tmp_path, 
     artifact_keys = [key for key in receipts if key.startswith("artifact:")]
     assert len(artifact_keys) == 1
     assert receipts[artifact_keys[0]] == "document-2"
+
+
+def test_image_artifact_retry_skips_individually_confirmed_image(tmp_path, monkeypatch):
+    db_path = tmp_path / "image-artifact-retry.db"
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="image retry", assignee="worker")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb.complete_task(conn, tid, summary="deliver images")
+        event_id = conn.execute(
+            "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'completed'",
+            (tid,),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE task_events SET payload = ? WHERE id = ?",
+            (json.dumps({"summary": "deliver images", "artifacts": [str(first), str(second)]}), event_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    adapter = RetryingImageArtifactAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert adapter.sent == [adapter.sent[0]]
+    assert adapter.images == [str(first), str(second), str(second)]
+    conn = kb.connect()
+    try:
+        assert kb.list_notify_subs(conn, tid) == []
+        receipts = conn.execute(
+            "SELECT delivery_key, message_id FROM kanban_notify_deliveries "
+            "WHERE task_id = ? ORDER BY delivery_key",
+            (tid,),
+        ).fetchall()
+    finally:
+        conn.close()
+    artifact_receipts = [row for row in receipts if row["delivery_key"].startswith("artifact:")]
+    assert sorted(row["message_id"] for row in artifact_receipts) == ["image-1", "image-3"]
 
 
 def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
