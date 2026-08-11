@@ -118,7 +118,12 @@ async def test_request_restart_is_idempotent():
 async def test_detached_restart_aborts_when_respawn_helper_cannot_start():
     runner, _adapter = make_restart_runner()
     runner.stop = AsyncMock()
-    runner._launch_detached_restart_command = AsyncMock(return_value=False)
+
+    async def _fail_after_latching():
+        runner._detached_restart_helper_started = True
+        raise OSError("spawn failed")
+
+    runner._launch_detached_restart_command = AsyncMock(side_effect=_fail_after_latching)
 
     assert runner.request_restart(detached=True, via_service=False) is True
     assert runner._restart_task is not None
@@ -128,7 +133,17 @@ async def test_detached_restart_aborts_when_respawn_helper_cannot_start():
     assert runner._restart_requested is False
     assert runner._restart_detached is False
     assert runner._restart_task_started is False
+    assert runner._detached_restart_helper_started is False
     assert runner._draining is False
+
+    # A retry must attempt a new helper, not trust a stale success latch.
+    runner._launch_detached_restart_command = AsyncMock(return_value=True)
+    assert runner.request_restart(detached=True, via_service=False) is True
+    assert runner._restart_task is not None
+    await runner._restart_task
+    runner.stop.assert_awaited_once_with(
+        restart=True, detached_restart=True, service_restart=False
+    )
 
 
 @pytest.mark.asyncio

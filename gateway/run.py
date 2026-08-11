@@ -10536,6 +10536,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         helper_started = await self._launch_detached_restart_command()
                     except Exception as e:
                         helper_started = False
+                        self._detached_restart_helper_started = False
                         logger.error("Failed to launch detached gateway restart helper: %s", e)
                     if not helper_started:
                         # The gateway is still healthy. Abort the restart and
