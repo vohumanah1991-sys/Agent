@@ -2489,6 +2489,19 @@ from gateway.whatsapp_identity import (
 logger = logging.getLogger(__name__)
 
 
+def _construct_agent_with_session_open(
+    constructor,
+    *,
+    session_id: object,
+    platform: object,
+):
+    """Emit the addressable-session boundary before agent construction."""
+    from hermes_cli.plugins import notify_session_open
+
+    notify_session_open(session_id, platform)
+    return constructor()
+
+
 _OWN_POLICY_OPEN_ENV = {
     Platform.WECOM: ("WECOM_DM_POLICY", "WECOM_GROUP_POLICY", "WECOM_ALLOW_ALL_USERS"),
     Platform.WEIXIN: ("WEIXIN_DM_POLICY", "WEIXIN_GROUP_POLICY", "WEIXIN_ALLOW_ALL_USERS"),
@@ -4963,7 +4976,8 @@ class TurnRunner:
 
         if agent is None:
             # Config changed or first message — create fresh agent
-            agent = ctx.AIAgent(
+            agent = _construct_agent_with_session_open(
+                lambda: ctx.AIAgent(
                 model=turn_route["model"],
                 **turn_route["runtime"],
                 **_checkpoint_agent_kwargs(ctx.user_config),
@@ -4999,7 +5013,10 @@ class TurnRunner:
                 skip_context_files=skip_context_files,
                 # Keep the persona even with minimal context: soul identity is
                 # a single small file, not part of the expensive walk.
-                load_soul_identity=True,
+                    load_soul_identity=True,
+                ),
+                session_id=ctx.session_id,
+                platform=platform_key,
             )
             if _cache_lock and _cache is not None:
                 with _cache_lock:

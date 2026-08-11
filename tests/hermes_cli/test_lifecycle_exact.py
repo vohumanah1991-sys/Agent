@@ -157,3 +157,83 @@ class TestExactLifecycle:
         resets = [k for n, k in events if n == "on_session_reset"]
         assert opens == [{"session_id": "sess-b", "platform": "cli"}]
         assert resets == [{"session_id": "sess-b", "old_session_id": "sess-a", "platform": "cli", "reason": "new_session"}]
+
+
+class TestHostOpenAcrossSurfaces:
+    def test_generic_host_open_rejects_empty_and_is_idempotent(self, monkeypatch):
+        import hermes_cli.plugins as plugins_mod
+
+        notify = getattr(plugins_mod, "notify_session_open", None)
+        assert callable(notify), "core requires a generic non-empty host-open seam"
+        events: list[tuple[str, dict]] = []
+
+        monkeypatch.setattr(
+            plugins_mod,
+            "invoke_hook",
+            lambda name, **kwargs: events.append((name, kwargs)) or [],
+        )
+        unique = "host-open-idempotent-r2"
+        assert notify("", "gateway") is False
+        assert notify(unique, "gateway") is True
+        assert notify(unique, "gateway") is False
+        assert events == [
+            ("on_session_open", {"session_id": unique, "platform": "gateway"})
+        ]
+
+    def test_tui_session_create_opens_before_deferred_agent_build(self, monkeypatch, tmp_path):
+        from tui_gateway import server
+
+        order: list[tuple[str, str, str]] = []
+        monkeypatch.setattr(server, "_completion_cwd", lambda params=None: str(tmp_path))
+        monkeypatch.setattr(
+            server,
+            "_schedule_agent_build",
+            lambda sid: order.append(("build", sid, "")),
+        )
+        monkeypatch.setattr(
+            server,
+            "_notify_session_open",
+            lambda session_id, platform: order.append(("open", session_id, platform)),
+            raising=False,
+        )
+        response = server._methods["session.create"]("r2", {"cols": 80, "source": "tui"})
+        sid = response["result"]["session_id"]
+        key = response["result"]["stored_session_id"]
+        try:
+            assert key
+            assert order == [("open", key, "tui"), ("build", sid, "")]
+        finally:
+            session = server._sessions.pop(sid, None)
+            if session is not None:
+                server._teardown_session(session)
+
+    def test_gateway_constructor_opens_before_agent_creation(self, monkeypatch):
+        import gateway.run as gateway_run
+        import hermes_cli.plugins as plugins_mod
+
+        construct = getattr(gateway_run, "_construct_agent_with_session_open", None)
+        assert callable(construct), "gateway requires a host-open constructor seam"
+        order: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            plugins_mod,
+            "notify_session_open",
+            lambda session_id, platform: order.append(("open", session_id)) or True,
+        )
+
+        def constructor(**kwargs):
+            order.append(("construct", kwargs["session_id"]))
+            return kwargs
+
+        result = construct(
+            lambda: constructor(
+                session_id="gateway-session-r2",
+                platform="discord",
+            ),
+            session_id="gateway-session-r2",
+            platform="discord",
+        )
+        assert result["session_id"] == "gateway-session-r2"
+        assert order == [
+            ("open", "gateway-session-r2"),
+            ("construct", "gateway-session-r2"),
+        ]

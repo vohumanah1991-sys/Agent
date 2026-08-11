@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections import OrderedDict
 import importlib.metadata
 import importlib.util
 import inspect
@@ -2481,6 +2482,43 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> List[Any]:
     Returns a list of non-``None`` return values from plugin callbacks.
     """
     return get_plugin_manager().invoke_hook(hook_name, **kwargs)
+
+
+# Host-open calls can converge from more than one host seam (for example a
+# resumed gateway session whose cached agent was rebuilt). Keep the boundary
+# idempotent and bounded rather than asking each plugin to defend against a
+# duplicate registration independently.
+_SESSION_OPEN_LIMIT = 4096
+_session_open_lock = threading.RLock()
+_session_open_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+
+def notify_session_open(session_id: object, platform: object) -> bool:
+    """Fire ``on_session_open`` once for a non-empty addressable session.
+
+    Returns ``True`` only for the call that emitted the hook. Empty IDs fail
+    closed and repeated ``(platform, session_id)`` boundaries are no-ops.
+    """
+    sid = str(session_id or "").strip()
+    surface = str(platform or "unknown").strip() or "unknown"
+    if not sid:
+        logger.warning("Refusing on_session_open for an empty session id")
+        return False
+    key = (surface, sid)
+    with _session_open_lock:
+        if key in _session_open_seen:
+            _session_open_seen.move_to_end(key)
+            return False
+        _session_open_seen[key] = None
+        while len(_session_open_seen) > _SESSION_OPEN_LIMIT:
+            _session_open_seen.popitem(last=False)
+    try:
+        invoke_hook("on_session_open", session_id=sid, platform=surface)
+    except Exception:
+        with _session_open_lock:
+            _session_open_seen.pop(key, None)
+        raise
+    return True
 
 
 # ---------------------------------------------------------------------------

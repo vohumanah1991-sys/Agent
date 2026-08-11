@@ -15357,12 +15357,9 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         # addressable; fire on_session_open so plugins can register a peer
         # BEFORE the first model turn. Distinct from on_session_start.
         try:
-            from hermes_cli.plugins import invoke_hook
-            invoke_hook(
-                "on_session_open",
-                session_id=str(getattr(self, "session_id", "") or ""),
-                platform="cli",
-            )
+            from hermes_cli.plugins import notify_session_open
+
+            notify_session_open(getattr(self, "session_id", ""), "cli")
         except Exception:
             pass
 
