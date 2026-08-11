@@ -6330,109 +6330,11 @@ class BasePlatformAdapter(ABC):
                 # thread-strict.
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
 
-                # Auto-TTS: if voice message, generate audio FIRST (before sending text)
-                # Gated via ``_should_auto_tts_for_chat``: fires when the chat has
-                # an explicit ``/voice on|tts`` opt-in OR when ``voice.auto_tts`` is
-                # True globally and no ``/voice off`` has been issued.
-                # Skip when streaming TTS already delivered audio for this turn
-                # (#60671) — the gateway streaming-TTS consumer sets the flag.
-                _tts_path = None
-                _tts_paths: List[str] = []
-                _tts_requested_path = None
-                if (self._should_auto_tts_for_chat(event.source.chat_id)
-                        and event.message_type == MessageType.VOICE
-                        and text_content
-                        and not media_files
-                        and not self._streaming_tts_turn_completed(
-                            session_key,
-                            getattr(interrupt_event, "_hermes_run_generation", None),
-                            event=event,
-                        )):
-                    try:
-                        from tools.tts_tool import text_to_speech_tool, check_tts_requirements
-                        if check_tts_requirements():
-                            import json as _json
-                            speech_text = self.prepare_tts_text(text_content)
-                            if not speech_text:
-                                raise ValueError("Empty text after markdown cleanup")
-                            # Pass an explicit platform-aware output path: the
-                            # HERMES_SESSION_PLATFORM contextvar the tool would
-                            # otherwise consult is already cleared by the time
-                            # this post-handler block runs, which silently
-                            # produced MP3 (audio attachment, not a native
-                            # voice bubble) on Opus platforms (#57049, #36685).
-                            _tts_requested_path = build_auto_tts_output_path(
-                                self.platform
-                            )
-                            tts_result_str = await asyncio.to_thread(
-                                text_to_speech_tool,
-                                text=speech_text,
-                                output_path=_tts_requested_path,
-                            )
-                            tts_data = _json.loads(tts_result_str)
-                            if tts_data.get("success", True):
-                                raw_tts_paths = tts_data.get("file_paths") or [
-                                    tts_data.get("file_path")
-                                ]
-                                _tts_paths = [
-                                    str(path) for path in raw_tts_paths
-                                    if path and Path(path).exists()
-                                ]
-                                _tts_path = _tts_paths[0] if _tts_paths else None
-                    except Exception as tts_err:
-                        logger.warning("[%s] Auto-TTS failed: %s", self.name, tts_err)
-
-                # Play TTS audio before text (voice-first experience)
-                _tts_caption_delivered = False
-                _tts_cleanup_paths = {_tts_requested_path, *_tts_paths} - {None}
-                for _tts_index, _tts_path in enumerate(_tts_paths):
-                    try:
-                        # Caption eligibility and payload stay on the ORIGINAL
-                        # reply text. The spoken script is for synthesis only:
-                        # normalization can shrink a long reply below the
-                        # 1024-char caption limit, and captioning that spoken
-                        # form would suppress the full formatted reply the
-                        # user is meant to receive as a separate message.
-                        # Caption only on the first file.
-                        telegram_tts_caption = None
-                        if (
-                            _tts_index == 0
-                            and self.platform == Platform.TELEGRAM
-                            and text_content
-                            and text_content[:1024] == text_content
-                        ):
-                            telegram_tts_caption = text_content
-                        tts_result = await self.play_tts(
-                            chat_id=event.source.chat_id,
-                            audio_path=_tts_path,
-                            caption=telegram_tts_caption,
-                            metadata=_final_thread_metadata,
-                        )
-                        _record_delivery(tts_result)
-                        _tts_caption_delivered = bool(
-                            _tts_caption_delivered
-                            or (
-                                telegram_tts_caption
-                                and getattr(tts_result, "success", False)
-                            )
-                        )
-                    finally:
-                        try:
-                            os.remove(_tts_path)
-                        except OSError:
-                            pass
-                if not _tts_paths and _tts_cleanup_paths:
-                    for _cleanup_path in _tts_cleanup_paths:
-                        try:
-                            os.remove(_cleanup_path)
-                        except OSError:
-                            pass
-
-                # Send the text portion. A reconnect may have replaced this
-                # adapter while its in-flight handler was still producing a
-                # final response; that response is a new message, so resolve
-                # the current transport before sending it.
-                if text_content and not _tts_caption_delivered:
+                # Auto-TTS (voice input, or runner-deferred auto voice reply
+                # via the ``auto_tts_wanted`` event marker) is delivered AFTER
+                # the text so the voice note lands at the end of the reply
+                # (voice-last), never before it.
+                if text_content:
                     delivery_adapter = self._final_delivery_adapter(event.source)
                     logger.info(
                         "[%s] Sending response (%d chars) to %s",
@@ -6662,10 +6564,89 @@ class BasePlatformAdapter(ABC):
                     except Exception as file_err:
                         logger.error("[%s] Error sending local file %s: %s", self.name, file_path, file_err)
 
+                # Auto-TTS on voice input (or runner-deferred auto voice reply
+                # via the ``auto_tts_wanted`` event marker): synthesize and
+                # deliver the voice note AFTER the text and any media, so it
+                # lands at the END of the reply (voice-last). Gated via
+                # ``_should_auto_tts_for_chat``: fires when the chat has an
+                # explicit ``/voice on|tts`` opt-in OR when ``voice.auto_tts``
+                # is True globally and no ``/voice off`` has been issued.
+                # Skip when streaming TTS already delivered audio for this
+                # turn (#60671) — the gateway streaming-TTS consumer sets the
+                # flag.
+                _tts_paths: List[str] = []
+                _tts_requested_path = None
+                if (self._should_auto_tts_for_chat(event.source.chat_id)
+                        and (
+                            event.message_type == MessageType.VOICE
+                            or bool((event.metadata or {}).get("auto_tts_wanted"))
+                        )
+                        and text_content
+                        and not media_files
+                        and not self._streaming_tts_turn_completed(
+                            session_key,
+                            getattr(interrupt_event, "_hermes_run_generation", None),
+                            event=event,
+                        )):
+                    try:
+                        from tools.tts_tool import text_to_speech_tool, check_tts_requirements
+                        if check_tts_requirements():
+                            import json as _json
+                            speech_text = self.prepare_tts_text(text_content)
+                            if not speech_text:
+                                raise ValueError("Empty text after markdown cleanup")
+                            # Pass an explicit platform-aware output path: the
+                            # HERMES_SESSION_PLATFORM contextvar the tool would
+                            # otherwise consult is already cleared by the time
+                            # this post-handler block runs, which silently
+                            # produced MP3 (audio attachment, not a native
+                            # voice bubble) on Opus platforms (#57049, #36685).
+                            _tts_requested_path = build_auto_tts_output_path(
+                                self.platform
+                            )
+                            tts_result_str = await asyncio.to_thread(
+                                text_to_speech_tool,
+                                text=speech_text,
+                                output_path=_tts_requested_path,
+                            )
+                            tts_data = _json.loads(tts_result_str)
+                            if tts_data.get("success", True):
+                                raw_tts_paths = tts_data.get("file_paths") or [
+                                    tts_data.get("file_path")
+                                ]
+                                _tts_paths = [
+                                    str(path) for path in raw_tts_paths
+                                    if path and Path(path).exists()
+                                ]
+                    except Exception as tts_err:
+                        logger.warning("[%s] Auto-TTS failed: %s", self.name, tts_err)
+
+                # Voice note goes out after the text reply (voice-last).
+                _tts_cleanup_paths = {_tts_requested_path, *_tts_paths} - {None}
+                for _tts_path in _tts_paths:
+                    try:
+                        tts_result = await self.play_tts(
+                            chat_id=event.source.chat_id,
+                            audio_path=_tts_path,
+                            metadata=_final_thread_metadata,
+                        )
+                        _record_delivery(tts_result)
+                    finally:
+                        try:
+                            os.remove(_tts_path)
+                        except OSError:
+                            pass
+                if not _tts_paths and _tts_cleanup_paths:
+                    for _cleanup_path in _tts_cleanup_paths:
+                        try:
+                            os.remove(_cleanup_path)
+                        except OSError:
+                            pass
+
                 # A3 (#29346): if a non-empty response produced nothing
                 # deliverable, fail loudly rather than dropping it in silence.
                 _anything_delivered = (
-                    delivery_attempted or _tts_caption_delivered
+                    delivery_attempted
                     or images or local_files or media_files
                 )
                 if not _anything_delivered and _response_pre_extract.strip():

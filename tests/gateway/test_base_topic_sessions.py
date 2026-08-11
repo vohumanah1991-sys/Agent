@@ -189,7 +189,9 @@ class TestTelegramAutoTtsCaptionDelivery:
             await adapter._process_message_background(event, build_session_key(event.source))
 
         adapter.play_tts.assert_awaited_once()
-        assert adapter.play_tts.await_args.kwargs["caption"] is None
+        # Voice-last contract: the voice note never carries a caption — the
+        # full formatted reply is always delivered as its own text message.
+        assert "caption" not in adapter.play_tts.await_args.kwargs
         assert adapter.sent == [
             {
                 "chat_id": "-1001",
