@@ -154,6 +154,19 @@ def test_run_slash_reclaim_running_task(kanban_home):
     assert "ready" in out2.lower()
 
 
+def test_run_slash_show_reads_diagnostics_before_closing_database(kanban_home):
+    """Human-readable show must not reuse its explicitly closed connection."""
+    with kb.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="inspectable task")
+
+    out = kc.run_slash(f"show {task_id}")
+
+    assert "Task " in out
+    assert "inspectable task" in out
+    assert "Cannot operate on a closed database" not in out
+    assert "error:" not in out
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -164,5 +177,4 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 # /kanban help / no-args / unknown-action UX (issue #21794)
 # ---------------------------------------------------------------------------
-
 
