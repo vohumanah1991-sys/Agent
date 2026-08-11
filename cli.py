@@ -9512,6 +9512,16 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                 _cprint(f"    Max output: {mi.max_output:,} tokens")
             _cprint(f"    Capabilities: {mi.format_capabilities()}")
 
+        # Show the effective reasoning effort (re-resolved for the new model
+        # on switch; session /reasoning override included).
+        _reasoning_rc = getattr(self.agent, "reasoning_config", None) if self.agent else None
+        if _reasoning_rc is not None:
+            if _reasoning_rc.get("enabled") is False:
+                _effort_display = "off"
+            else:
+                _effort_display = _reasoning_rc.get("effort") or "medium"
+            _cprint(f"    Reasoning effort: {_effort_display}")
+
         cache_enabled = (
             (base_url_host_matches(result.base_url or "", "openrouter.ai") and "claude" in result.new_model.lower())
             or result.api_mode == "anthropic_messages"
@@ -9859,6 +9869,16 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             if mi.max_output:
                 _cprint(f"    Max output: {mi.max_output:,} tokens")
             _cprint(f"    Capabilities: {mi.format_capabilities()}")
+
+        # Show the effective reasoning effort (re-resolved for the new model
+        # on switch; session /reasoning override included).
+        _reasoning_rc = getattr(self.agent, "reasoning_config", None) if self.agent else None
+        if _reasoning_rc is not None:
+            if _reasoning_rc.get("enabled") is False:
+                _effort_display = "off"
+            else:
+                _effort_display = _reasoning_rc.get("effort") or "medium"
+            _cprint(f"    Reasoning effort: {_effort_display}")
 
         # Cache notice
         cache_enabled = (
