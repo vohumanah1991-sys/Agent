@@ -1617,6 +1617,11 @@ class AIAgent:
         """
         if not self._session_db:
             return
+        # AGT-141: an internal fork (the background skill/memory review) shares the
+        # parent's session_db purely so its token usage is accounted on the parent's
+        # row. It must not write its own turns into that session's message log.
+        if getattr(self, "_skip_session_db_message_flush", False):
+            return
         self._apply_persist_user_message_override(messages)
         try:
             # Retry row creation if the earlier attempt failed transiently.

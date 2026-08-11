@@ -652,7 +652,27 @@ def _run_review_in_thread(
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 skip_memory=True,
+                # AGT-141: the fork pins the parent's ``session_id`` (below), so hand it
+                # the parent's session store as well. Without it ``agent._session_db`` is
+                # None, conversation_loop.py skips its ``update_token_counts`` write, and
+                # every token this review burns is invisible to state.db — while the
+                # provider bills it and Langfuse logs it under the parent's session id.
+                # Measured on the akasha-trading positions-optimize crons (2026-08-11,
+                # OpenAI Responses ground truth): the review is the trailing 4-9 API calls
+                # of every pass and 10-15% (gpt-5.4-mini) to ~27% (claude-sonnet-4-6) of
+                # its real cost, so state.db and everything downstream of it (the cost
+                # reconciler, /insights, the cron's own cost readout) under-reported by
+                # exactly that much.
+                session_db=getattr(agent, "_session_db", None),
             )
+            # The parent's row already exists, so skip _ensure_db_session(): the fork must
+            # only ADD its per-call deltas. ``update_token_counts`` is incremental and does
+            # its own INSERT OR IGNORE, so the row is still guaranteed.
+            review_agent._session_db_created = True
+            # Token accounting is the ONLY thing that belongs on the shared row — the fork
+            # must not append its harness prompt and review turns to the parent session's
+            # message log (it is a fork of the conversation, not a continuation of it).
+            review_agent._skip_session_db_message_flush = True
             review_agent._memory_write_origin = "background_review"
             review_agent._memory_write_context = "background_review"
             # The review fork pins the parent's cached system prompt and keeps
