@@ -995,9 +995,11 @@ class GatewayKanbanWatchersMixin:
             from gateway.config import Platform
             from hermes_cli import kanban_db as _kb
             from hermes_cli.kanban_board_incidents import (
+                claim_delivery,
                 format_incident_message,
                 list_pending_delivery,
                 mark_delivered,
+                release_delivery_claim,
             )
         except Exception:
             logger.warning("kanban board escalation: dependencies unavailable; disabled")
@@ -1048,15 +1050,45 @@ class GatewayKanbanWatchersMixin:
                     return pending
 
                 for board_slug, incident in await asyncio.to_thread(_collect_pending):
+                    def _claim():
+                        conn = _kb.connect(board=board_slug)
+                        try:
+                            return claim_delivery(conn, incident.incident_id)
+                        finally:
+                            conn.close()
+
+                    if not await asyncio.to_thread(_claim):
+                        continue
                     metadata = {}
                     if getattr(home, "thread_id", None):
                         metadata["thread_id"] = home.thread_id
-                    result = await adapter.send(
-                        home.chat_id,
-                        format_incident_message(board_slug, incident),
-                        metadata=metadata,
-                    )
+                    try:
+                        result = await adapter.send(
+                            home.chat_id,
+                            format_incident_message(board_slug, incident),
+                            metadata=metadata,
+                        )
+                    except Exception:
+                        def _release():
+                            conn = _kb.connect(board=board_slug)
+                            try:
+                                return release_delivery_claim(
+                                    conn, incident.incident_id
+                                )
+                            finally:
+                                conn.close()
+                        await asyncio.to_thread(_release)
+                        raise
                     if getattr(result, "success", True) is False:
+                        def _release_failed_result():
+                            conn = _kb.connect(board=board_slug)
+                            try:
+                                return release_delivery_claim(
+                                    conn, incident.incident_id
+                                )
+                            finally:
+                                conn.close()
+                        await asyncio.to_thread(_release_failed_result)
                         raise RuntimeError(
                             "Telegram board incident delivery failed: "
                             f"{getattr(result, 'error', None) or 'unknown error'}"
@@ -1069,7 +1101,14 @@ class GatewayKanbanWatchersMixin:
                         finally:
                             conn.close()
 
-                    await asyncio.to_thread(_mark)
+                    if not await asyncio.to_thread(_mark):
+                        logger.warning(
+                            "kanban board escalation [%s]: incident %s changed "
+                            "state before delivery commit",
+                            board_slug,
+                            incident.incident_id,
+                        )
+                        continue
                     logger.info(
                         "kanban board escalation [%s]: delivered incident %s",
                         board_slug,

@@ -4953,22 +4953,23 @@ def _call_fallback_candidate_sync(
     expired token), mark the provider unhealthy and return ``None`` so the
     caller can continue to the next fallback layer. Non-auth errors raise.
 
-    ``effective_timeout`` is bounded by the configured chain's remaining
-    monotonic budget. A candidate-specific timeout may further reduce that
-    budget but may never reset or extend it.
+    A candidate-specific timeout replaces the primary/task timeout. When an
+    outer fallback-chain deadline exists, its remaining monotonic budget still
+    caps the candidate and can never be reset or extended.
     """
+    fb_timeout = _fallback_entry_timeout(task, fb_label)
+    if fb_timeout is not None:
+        effective_timeout = fb_timeout
     if chain_deadline is not None:
         effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
     if effective_timeout <= 0:
         return None
-    fb_timeout = _fallback_entry_timeout(task, fb_label)
-    if fb_timeout is not None and fb_timeout < effective_timeout:
+    if fb_timeout is not None:
         logger.info(
-            "Auxiliary %s: %s capped at configured timeout %.0fs "
+            "Auxiliary %s: %s using configured timeout %.0fs "
             "(chain budget remaining %.0fs)",
             task or "call", fb_label, fb_timeout, effective_timeout,
         )
-        effective_timeout = fb_timeout
     destination = _fallback_destination(task, fb_client, fb_model, fb_label)
     fallback_messages, fallback_tools = _replan_synchronous_cache_sections(
         messages,
@@ -5072,18 +5073,19 @@ async def _call_fallback_candidate_async(
     chain_deadline: Optional[float] = None,
 ) -> Optional[Any]:
     """Async mirror of :func:`_call_fallback_candidate_sync`."""
+    fb_timeout = _fallback_entry_timeout(task, fb_label)
+    if fb_timeout is not None:
+        effective_timeout = fb_timeout
     if chain_deadline is not None:
         effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
     if effective_timeout <= 0:
         return None
-    fb_timeout = _fallback_entry_timeout(task, fb_label)
-    if fb_timeout is not None and fb_timeout < effective_timeout:
+    if fb_timeout is not None:
         logger.info(
-            "Auxiliary %s: %s capped at configured timeout %.0fs "
+            "Auxiliary %s: %s using configured timeout %.0fs "
             "(chain budget remaining %.0fs)",
             task or "call", fb_label, fb_timeout, effective_timeout,
         )
-        effective_timeout = fb_timeout
     destination = _fallback_destination(task, fb_client, fb_model, fb_label)
     fallback_messages, fallback_tools = _replan_synchronous_cache_sections(
         messages,

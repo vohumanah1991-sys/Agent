@@ -27756,12 +27756,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
 
         # Planned stop check: service managers and `hermes gateway stop`
         # also send SIGTERM, which is indistinguishable from an unexpected
-        # external kill unless the CLI marks it first. SIGINT comes from an
-        # interactive Ctrl+C and is likewise an intentional foreground stop.
+        # external kill unless the CLI marks it first. SIGINT is also a
+        # deliverable external signal (`kill -INT`), so it must prove the same
+        # authorization rather than being assumed to be an interactive Ctrl+C.
         planned_stop = False
-        if received_signal == signal.SIGINT:
-            planned_stop = True
-        elif not planned_takeover:
+        if not planned_takeover:
             try:
                 from gateway.status import consume_planned_stop_marker_for_self
                 planned_stop = consume_planned_stop_marker_for_self()

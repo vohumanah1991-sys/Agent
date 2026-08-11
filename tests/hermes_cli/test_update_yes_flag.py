@@ -30,8 +30,9 @@ def _make_run_side_effect(
                 cmd, 0 if verify_ok else 128, stdout="", stderr=""
             )
         if "rev-list" in joined:
+            count = "0" if f"origin/{branch}..HEAD" in joined else commit_count
             return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{commit_count}\n", stderr=""
+                cmd, 0, stdout=f"{count}\n", stderr=""
             )
         # `git status --porcelain` for dirty-tree detection during autostash.
         if "status" in joined and "--porcelain" in joined:

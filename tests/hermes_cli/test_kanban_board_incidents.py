@@ -42,6 +42,7 @@ def test_incident_dedup_ack_resolve_and_reopen(conn) -> None:
     assert same.occurrences == 2
     assert len(incidents.list_pending_delivery(conn)) == 1
 
+    assert incidents.claim_delivery(conn, first.incident_id, now=110)
     assert incidents.mark_delivered(conn, first.incident_id, now=111)
     assert incidents.list_pending_delivery(conn) == []
     assert incidents.acknowledge_incident(conn, first.incident_id, actor="isaac", now=112)
@@ -63,6 +64,39 @@ def test_incident_dedup_ack_resolve_and_reopen(conn) -> None:
     assert reopened.incident_id != first.incident_id
     assert reopened.generation == 2
     assert len(incidents.list_pending_delivery(conn)) == 1
+
+
+def test_acknowledged_snapshot_cannot_be_claimed_for_delivery(conn) -> None:
+    from hermes_cli import kanban_board_incidents as incidents
+
+    incident = incidents.upsert_incident(
+        conn,
+        condition="input_gate",
+        stable_key="dev-team:input_gate",
+        summary="needs approval",
+        now=200,
+    )
+    assert incidents.list_pending_delivery(conn)
+    assert incidents.acknowledge_incident(
+        conn, incident.incident_id, actor="isaac", now=201
+    )
+    assert not incidents.claim_delivery(conn, incident.incident_id, now=202)
+
+
+def test_stale_delivery_claim_returns_to_pending(conn, monkeypatch) -> None:
+    from hermes_cli import kanban_board_incidents as incidents
+
+    incident = incidents.upsert_incident(
+        conn,
+        condition="security_gate",
+        stable_key="dev-team:security_gate",
+        summary="security approval",
+        now=300,
+    )
+    assert incidents.claim_delivery(conn, incident.incident_id, now=300)
+    monkeypatch.setattr(incidents.time, "time", lambda: 601)
+    pending = incidents.list_pending_delivery(conn)
+    assert [row.incident_id for row in pending] == [incident.incident_id]
 
 
 def test_scanner_only_escalates_unresolvable_conditions(conn) -> None:

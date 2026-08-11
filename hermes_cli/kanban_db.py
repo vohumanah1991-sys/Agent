@@ -4094,8 +4094,8 @@ def record_completion_judge_rejection(
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM task_events "
             "WHERE task_id = ? AND kind = 'completion_judge_rejected' "
-            "AND json_extract(payload, '$.fingerprint') = ?",
-            (task_id, str(fingerprint)),
+            "AND run_id IS ? AND json_extract(payload, '$.fingerprint') = ?",
+            (task_id, run_id, str(fingerprint)),
         ).fetchone()
         return int(row["n"] if row else 0)
 

@@ -242,6 +242,13 @@ def _is_pid_ancestor_of_current_process(target_pid: int) -> bool:
 
 def _request_gateway_self_restart(pid: int) -> bool:
     """Ask a running gateway ancestor to restart itself asynchronously."""
+    # Service restart functions already own lifecycle.lock. Sending SIGUSR1
+    # from under that lock would make the target deadlock trying to acquire the
+    # same lock in begin_inband_restart(). Those callers use the signed
+    # planned-stop/SIGTERM path while retaining ownership through the drain.
+    from hermes_cli import lifecycle_lock as _lifecycle_lock
+    if _lifecycle_lock.lifecycle_lock_owned_by_current_thread():
+        return False
     if not hasattr(signal, "SIGUSR1"):
         return False
     if not _is_pid_ancestor_of_current_process(pid):
@@ -279,6 +286,9 @@ def _graceful_restart_via_sigusr1(pid: int, drain_timeout: float) -> bool:
         False if SIGUSR1 couldn't be sent or the process didn't exit in
         time (caller should fall back to a harder restart path).
     """
+    from hermes_cli import lifecycle_lock as _lifecycle_lock
+    if _lifecycle_lock.lifecycle_lock_owned_by_current_thread():
+        return False
     if not hasattr(signal, "SIGUSR1"):
         return False
     if pid <= 0:
@@ -1496,6 +1506,7 @@ def _gateway_list() -> None:
         print(" — ".join(parts))
 
 
+@lifecycle_serialized("gateway process termination")
 def kill_gateway_processes(
     force: bool = False, exclude_pids: set | None = None, all_profiles: bool = False
 ) -> int:
@@ -1509,10 +1520,19 @@ def kill_gateway_processes(
             through to :func:`find_gateway_pids`.
     """
     pids = find_gateway_pids(exclude_pids=exclude_pids, all_profiles=all_profiles)
+    if all_profiles and pids:
+        raise RuntimeError(
+            "Refusing unscoped all-profile process termination: each profile "
+            "must be stopped through its own lifecycle owner so receipts bind "
+            "the correct HERMES_HOME"
+        )
     killed = 0
 
     for pid in pids:
         try:
+            from gateway.status import write_planned_stop_marker
+            if not write_planned_stop_marker(pid, action="stop"):
+                raise RuntimeError(f"could not authorize gateway stop for PID {pid}")
             terminate_pid(pid, force=force)
             killed += 1
         except ProcessLookupError:
@@ -3533,6 +3553,9 @@ def systemd_restart(system: bool = False):
             if _systemd_service_is_start_limited(system=system):
                 return
 
+        from gateway.status import write_planned_stop_marker
+        if not write_planned_stop_marker(pid, action="restart"):
+            raise RuntimeError("could not authorize systemd gateway restart")
         print(
             f"⚠ Graceful restart did not complete within {int(wait_budget)}s; "
             "forcing a service restart..."
@@ -4659,6 +4682,9 @@ def launchd_restart():
             _clear_launchd_unsupported_marker()
             return
         if pid is not None:
+            from gateway.status import write_planned_stop_marker
+            if not write_planned_stop_marker(pid, action="restart"):
+                raise RuntimeError("could not authorize launchd gateway restart")
             # Announce the drain BEFORE waiting on it. This wait can run for
             # the full drain budget (180s by default) while the old gateway
             # finishes in-flight agent runs, and it streams into surfaces with

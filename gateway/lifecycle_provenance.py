@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import secrets
+import stat
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -29,6 +30,20 @@ _ALLOWED_ACTIONS = frozenset({"stop", "restart", "takeover"})
 
 class LifecycleAuthorizationError(RuntimeError):
     """Raised when lifecycle authority cannot be proven."""
+
+
+def _fsync_directory(path: Path) -> None:
+    """Best-effort directory sync for durable create/replace operations."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -101,13 +116,21 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     finally:
         os.close(fd)
     os.replace(temp, path)
+    _fsync_directory(path.parent)
 
 
 def _load_or_create_key(home: Optional[Path] = None) -> bytes:
     path = key_path(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        path.parent.chmod(0o700)
+    except OSError as exc:
+        raise LifecycleAuthorizationError(
+            "lifecycle provenance key directory is not private"
+        ) from exc
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
     except FileExistsError:
         fd = None
     if fd is not None:
@@ -117,12 +140,37 @@ def _load_or_create_key(home: Optional[Path] = None) -> bytes:
             os.fsync(fd)
         finally:
             os.close(fd)
-    mode = path.stat().st_mode & 0o777
+        _fsync_directory(path.parent)
+    try:
+        read_fd = os.open(path, os.O_RDONLY | nofollow)
+    except OSError as exc:
+        raise LifecycleAuthorizationError(
+            "lifecycle provenance key cannot be opened safely"
+        ) from exc
+    try:
+        metadata = os.fstat(read_fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise LifecycleAuthorizationError(
+                "lifecycle provenance key must be one regular single-link file"
+            )
+        if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+            raise LifecycleAuthorizationError(
+                "lifecycle provenance key is not owned by this user"
+            )
+        mode = metadata.st_mode & 0o777
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(read_fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        key = b"".join(chunks)
+    finally:
+        os.close(read_fd)
     if mode & 0o077:
         raise LifecycleAuthorizationError(
             f"lifecycle provenance key has unsafe permissions {oct(mode)}"
         )
-    key = path.read_bytes()
     if len(key) < 32:
         raise LifecycleAuthorizationError("lifecycle provenance key is invalid")
     return key
@@ -277,6 +325,9 @@ def consume_authorization(
         destination = _consumed_dir(home) / path.name
         destination.parent.mkdir(parents=True, exist_ok=True)
         os.replace(path, destination)
+        _fsync_directory(path.parent)
+        if destination.parent != path.parent:
+            _fsync_directory(destination.parent)
         _append_jsonl(
             audit_path(home),
             {

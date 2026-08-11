@@ -191,3 +191,33 @@ def test_authorization_requires_lifecycle_owner_by_default(home: Path) -> None:
     finally:
         lock.release()
     assert receipt.authorization_id
+
+
+def test_key_symlink_is_rejected(home: Path) -> None:
+    from gateway.lifecycle_provenance import (
+        LifecycleAuthorizationError,
+        issue_authorization,
+        key_path,
+    )
+    from hermes_cli.lifecycle_lock import LifecycleLock
+
+    target = home / "outside-key"
+    target.write_bytes(b"x" * 32)
+    target.chmod(0o600)
+    path = key_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+    lock = LifecycleLock(home / "gateway" / "lifecycle.lock")
+    assert lock.acquire()
+    try:
+        with pytest.raises(LifecycleAuthorizationError):
+            issue_authorization(
+                action="stop",
+                target_pid=os.getpid(),
+                target_start_token="test",
+                actor="test",
+                reason="symlink rejection",
+                home=home,
+            )
+    finally:
+        lock.release()

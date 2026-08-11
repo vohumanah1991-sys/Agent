@@ -982,31 +982,32 @@ def _handle_block(args: dict, **kw) -> str:
                     f"completion judge will evaluate it."
                 )
         try:
-            # Legacy workers used `review-required:` as a sticky needs_input
-            # block while downstream reviewer cards depended on this parent.
-            # That graph can never promote. Route the exact legacy sentinel to
-            # the existing first-class same-card review state instead. This
-            # strengthens the review gate; it never completes or auto-approves.
+            # Legacy workers used `review-required:` without naming a reviewer.
+            # Auto-routing that ambiguous sentinel leaves the implementer
+            # assigned and can dispatch the same profile as its own reviewer—or
+            # bypass an external/human gate. Park it as a visible human gate.
+            # New workers must call kanban_request_review with an explicit
+            # reviewer for autonomous same-card review.
             if reason.lower().startswith("review-required:"):
-                review_summary = reason.split(":", 1)[1].strip() or reason
-                ok, fail_reason = kb.request_review(
+                ok = kb.block_task(
                     conn,
                     tid,
-                    summary=review_summary,
+                    reason=reason,
+                    kind="needs_input",
                     expected_run_id=_worker_run_id(tid),
-                    with_reason=True,
                 )
                 if not ok:
                     return tool_error(
-                        "could not route legacy review block to first-class "
-                        f"review: {fail_reason or 'run state changed'}"
+                        "could not park legacy review block as a human gate "
+                        "(run state changed)"
                     )
                 run = kb.latest_run(conn, tid)
                 return _ok(
                     task_id=tid,
                     run_id=run.id if run else None,
-                    status="review",
-                    routed_from_legacy_review_block=True,
+                    status="blocked",
+                    block_kind="needs_input",
+                    legacy_review_requires_explicit_reviewer=True,
                 )
             supervisor_id = None
             if adaptive_config is not None and adaptive_board is not None:

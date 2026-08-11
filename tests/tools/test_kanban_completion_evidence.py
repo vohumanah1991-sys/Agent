@@ -39,7 +39,7 @@ def test_completion_judge_receives_structured_scoped_evidence(monkeypatch: pytes
     assert "Evaluate only this card's scoped role" in captured["goal"]
 
 
-def test_review_required_block_routes_to_first_class_review(
+def test_legacy_review_required_block_parks_for_explicit_reviewer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -68,16 +68,49 @@ def test_review_required_block_routes_to_first_class_review(
             }
         )
     )
-    assert result["status"] == "review"
-    assert result["routed_from_legacy_review_block"] is True
+    assert result["status"] == "blocked"
+    assert result["legacy_review_requires_explicit_reviewer"] is True
     conn = kb.connect(db_path)
     task = kb.get_task(conn, task_id)
     assert task is not None
-    assert task.status == "review"
-    assert task.block_kind is None
+    assert task.status == "blocked"
+    assert task.block_kind == "needs_input"
     events = kb.list_events(conn, task_id)
-    assert any(event.kind == "review_requested" for event in events)
-    assert not any(event.kind == "blocked" for event in events)
+    assert any(event.kind == "blocked" for event in events)
+    assert not any(event.kind == "review_requested" for event in events)
+    conn.close()
+
+
+def test_completion_judge_recurrence_is_scoped_to_current_run(tmp_path: Path) -> None:
+    conn = kb.connect(tmp_path / "kanban.db")
+    task_id = kb.create_task(conn, title="Retryable judged task", assignee="devbuilder")
+    first = kb.claim_task(conn, task_id, claimer="devbuilder:first")
+    assert first is not None
+    assert kb.record_completion_judge_rejection(
+        conn,
+        task_id,
+        reason="same rejection",
+        fingerprint="same-fingerprint",
+        expected_run_id=first.current_run_id,
+    ) == 1
+    assert kb.block_task(
+        conn,
+        task_id,
+        reason="retry",
+        kind="recoverable",
+        expected_run_id=first.current_run_id,
+    )
+    assert kb.unblock_task(conn, task_id)
+    second = kb.claim_task(conn, task_id, claimer="devbuilder:second")
+    assert second is not None
+    assert second.current_run_id != first.current_run_id
+    assert kb.record_completion_judge_rejection(
+        conn,
+        task_id,
+        reason="same rejection",
+        fingerprint="same-fingerprint",
+        expected_run_id=second.current_run_id,
+    ) == 1
     conn.close()
 
 

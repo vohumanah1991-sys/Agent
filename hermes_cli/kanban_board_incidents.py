@@ -53,6 +53,7 @@ def ensure_schema(conn: Any) -> None:
             occurrences INTEGER NOT NULL DEFAULT 1,
             first_seen INTEGER NOT NULL,
             last_seen INTEGER NOT NULL,
+            delivery_claimed_at INTEGER,
             delivered_at INTEGER,
             acknowledged_at INTEGER,
             acknowledged_by TEXT,
@@ -61,6 +62,14 @@ def ensure_schema(conn: Any) -> None:
         )
         """
     )
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(kanban_board_incidents)").fetchall()
+    }
+    if "delivery_claimed_at" not in columns:
+        conn.execute(
+            "ALTER TABLE kanban_board_incidents ADD COLUMN delivery_claimed_at INTEGER"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_board_incident_delivery "
         "ON kanban_board_incidents(state, delivery_state, first_seen)"
@@ -181,6 +190,14 @@ def upsert_incident(
 
 def list_pending_delivery(conn: Any, *, limit: int = 20) -> list[BoardIncident]:
     ensure_schema(conn)
+    stale_before = int(time.time()) - 300
+    with conn:
+        conn.execute(
+            "UPDATE kanban_board_incidents SET delivery_state = 'pending', "
+            "delivery_claimed_at = NULL WHERE state = 'open' "
+            "AND delivery_state = 'sending' AND delivery_claimed_at < ?",
+            (stale_before,),
+        )
     rows = conn.execute(
         "SELECT * FROM kanban_board_incidents "
         "WHERE state = 'open' AND delivery_state = 'pending' "
@@ -190,13 +207,40 @@ def list_pending_delivery(conn: Any, *, limit: int = 20) -> list[BoardIncident]:
     return [_row(row) for row in rows]
 
 
+def claim_delivery(conn: Any, incident_id: str, *, now: Optional[int] = None) -> bool:
+    """Atomically reserve one still-open incident immediately before sending."""
+    ensure_schema(conn)
+    ts = int(time.time() if now is None else now)
+    with conn:
+        cur = conn.execute(
+            "UPDATE kanban_board_incidents SET delivery_state = 'sending', "
+            "delivery_claimed_at = ? WHERE incident_id = ? AND state = 'open' "
+            "AND delivery_state = 'pending'",
+            (ts, incident_id),
+        )
+    return cur.rowcount == 1
+
+
+def release_delivery_claim(conn: Any, incident_id: str) -> bool:
+    """Return a failed send reservation to pending for bounded retry."""
+    ensure_schema(conn)
+    with conn:
+        cur = conn.execute(
+            "UPDATE kanban_board_incidents SET delivery_state = 'pending', "
+            "delivery_claimed_at = NULL WHERE incident_id = ? AND state = 'open' "
+            "AND delivery_state = 'sending'",
+            (incident_id,),
+        )
+    return cur.rowcount == 1
+
+
 def mark_delivered(conn: Any, incident_id: str, *, now: Optional[int] = None) -> bool:
     ensure_schema(conn)
     ts = int(time.time() if now is None else now)
     with conn:
         cur = conn.execute(
             "UPDATE kanban_board_incidents SET delivery_state = 'sent', delivered_at = ? "
-            "WHERE incident_id = ? AND state = 'open' AND delivery_state = 'pending'",
+            "WHERE incident_id = ? AND state = 'open' AND delivery_state = 'sending'",
             (ts, incident_id),
         )
     return cur.rowcount == 1
@@ -297,7 +341,8 @@ def scan_board_incidents(
     active: set[str] = set()
     rows = conn.execute(
         "SELECT id, title, assignee, status, block_kind, block_recurrences, "
-        "consecutive_failures FROM tasks WHERE status NOT IN ('done', 'archived')"
+        "consecutive_failures, current_run_id FROM tasks "
+        "WHERE status NOT IN ('done', 'archived')"
     ).fetchall()
     max_cycles = int(getattr(adaptive_config, "max_recovery_cycles", 2) or 2)
     for task in rows:
@@ -375,8 +420,9 @@ def scan_board_incidents(
             "SELECT json_extract(payload, '$.fingerprint') AS fingerprint, COUNT(*) AS n, "
             "MAX(id) AS event_id FROM task_events "
             "WHERE task_id = ? AND kind = 'completion_judge_rejected' "
+            "AND run_id IS ? "
             "GROUP BY json_extract(payload, '$.fingerprint') HAVING COUNT(*) >= 2",
-            (task_id,),
+            (task_id, task["current_run_id"]),
         ).fetchall()
         for loop in judge:
             if not loop["fingerprint"]:
