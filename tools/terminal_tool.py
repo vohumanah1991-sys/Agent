@@ -2824,8 +2824,8 @@ def terminal_tool(
                     "exit_code": 1,
                     "error": (
                         "Blocked: `hermes update` cannot run from a gateway-originated "
-                        "terminal session. Use the gateway's dedicated /update command "
-                        "or run the update from a separate shell."
+                        "terminal session. Run the update through an external trusted "
+                        "release process outside the gateway."
                     ),
                     "status": "error",
                 }, ensure_ascii=False)

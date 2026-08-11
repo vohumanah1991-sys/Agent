@@ -319,6 +319,9 @@ class TestTerminalToolGatewayLifecycleGuard:
 
         assert result["exit_code"] == 1
         assert "Blocked" in result["error"]
+        if command.startswith("hermes update"):
+            assert "external trusted release process" in result["error"]
+            assert "dedicated /update" not in result["error"]
 
     def test_blocks_lifecycle_command_hidden_in_referenced_script(
         self, monkeypatch, tmp_path
