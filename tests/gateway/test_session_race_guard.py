@@ -237,6 +237,7 @@ async def test_stop_during_sentinel_force_cleans_session():
     """If /stop arrives while the sentinel is set (agent still starting),
     it should force-clean the sentinel and unlock the session."""
     runner = _make_runner()
+    runner.session_store.clear_resume_pending = MagicMock(return_value=True)
     event1 = _make_event(text="hello")
     session_key = build_session_key(event1.source)
 
@@ -264,6 +265,7 @@ async def test_stop_during_sentinel_force_cleans_session():
         assert session_key not in runner._running_agents, (
             "/stop must remove sentinel so the session is unlocked"
         )
+        runner.session_store.clear_resume_pending.assert_called_once_with(session_key)
 
         # Should NOT be queued as pending
         adapter = runner.adapters[Platform.TELEGRAM]

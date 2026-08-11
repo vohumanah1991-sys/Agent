@@ -24013,6 +24013,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             adapter.get_pending_message(session_key)  # consume and discard
         if _iac_state is not None:
             _iac_state.persistent.pending_command_text = None
+        # Explicit /stop and /new supersede automatic restart recovery.  A
+        # stale resume_pending marker otherwise replays the just-stopped turn
+        # on the next gateway boot, making /stop appear ineffective and
+        # feeding restart loops.  These are the only callers of this helper.
+        try:
+            await self.async_session_store.clear_resume_pending(session_key)
+        except Exception:
+            logger.debug(
+                "Failed to clear resume_pending after explicit session interrupt",
+                exc_info=True,
+            )
         if release_running_state:
             self._release_running_agent_state(session_key)
             # Evict the cached agent: ``_interrupt_requested`` is only
