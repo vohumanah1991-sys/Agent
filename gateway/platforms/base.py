@@ -1900,6 +1900,14 @@ MEDIA_DELIVERY_EXTS: Tuple[str, ...] = (
     ".html", ".htm",
 )
 
+# Auto-detected bare-path delivery cap. Bare file paths in response text are
+# delivered as native uploads; a path pointing at a multi-hundred-KB file would
+# split into hundreds of platform chunks (Telegram hard-caps messages at 4096
+# chars) and trigger flood control + Markdown parse failures. Files above this
+# threshold are skipped (agent can still send explicitly via MEDIA:). Images
+# referenced by the model usually stay well under this cap.
+_AUTO_DELIVERY_MAX_BYTES: int = 200 * 1024  # 200 KB
+
 # Regex alternation fragment of bare extensions (no leading dot), e.g.
 # ``png|jpe?g|...``. ``jpe?g`` collapses jpg/jpeg into one branch. Sorted
 # longest-first so the alternation never matches a shorter ext as a prefix of
@@ -5020,6 +5028,21 @@ class BasePlatformAdapter(ABC):
             raw = match.group(0)
             expanded = os.path.expanduser(raw)
             if os.path.isfile(expanded):
+                try:
+                    fsize = os.path.getsize(expanded)
+                except OSError:
+                    fsize = 0
+                if fsize > _AUTO_DELIVERY_MAX_BYTES:
+                    # A huge file referenced by a bare path would balloon the
+                    # outbound message (Telegram caps at 4096 chars; a 800KB
+                    # file becomes ~200 split chunks → flood control + Markdown
+                    # parse failures). Skip auto-delivery for oversized files;
+                    # the agent can still attach them explicitly via MEDIA:.
+                    logger.warning(
+                        "Skipping oversized bare file path (%d bytes): %s",
+                        fsize, _log_safe_path(raw),
+                    )
+                    continue
                 found.append((raw, expanded))
             else:
                 # The reply mentions a deliverable-looking path that does not
