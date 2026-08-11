@@ -1970,6 +1970,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                     user_id=origin_user_id or "system:cron",
                                     user_name="Cron",
                                     thread_id=str(opened_thread_id),
+                                    profile=origin.get("profile") or None,
                                 )
                                 dest_entry = session_store.get_or_create_session(
                                     dest_source
@@ -1978,7 +1979,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                     platform=str(platform.value),
                                     chat_id=str(chat_id),
                                     thread_id=str(opened_thread_id),
-                                    profile_scope="default",
+                                    profile_scope=origin.get("profile") or "default",
                                     owner_user_scope=origin_user_id or "system:cron",
                                     session_key=dest_entry.session_key,
                                     session_id=dest_entry.session_id,

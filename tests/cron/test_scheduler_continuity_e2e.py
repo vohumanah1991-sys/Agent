@@ -128,6 +128,38 @@ class TestContinuitySeedWiring:
         assert bindings[0]["platform_message_id"] == "out-9001"
         assert bindings[0]["session_id"] == "sess-cron-e2e"
 
+    def test_multiplex_profile_seed_resolves_only_in_origin_profile(self):
+        """Secondary-profile cron delivery and reply stay in one namespace."""
+        from gateway.platforms.base import SendResult
+
+        mc = _mc()
+        adapter = _make_adapter(SendResult(success=True, message_id="out-9001"))
+        job = self._job()
+        job["origin"]["profile"] = "research"
+
+        _deliver(job, adapter)
+
+        source = adapter._session_store.get_or_create_session.call_args.args[0]
+        assert source.profile == "research"
+        resolved = mc.resolve_binding(
+            platform="telegram",
+            chat_id="123",
+            thread_id="9001",
+            platform_message_id="out-9001",
+            owner_user_scope="u1",
+            profile_scope="research",
+        )
+        assert resolved is not None
+        assert resolved["session_id"] == "sess-cron-e2e"
+        assert mc.resolve_binding(
+            platform="telegram",
+            chat_id="123",
+            thread_id="9001",
+            platform_message_id="out-9001",
+            owner_user_scope="u1",
+            profile_scope="default",
+        ) is None
+
     def test_definitive_failure_compensates_seed(self):
         """Definitive rejection compensates the seed: the obligation is
         failed and never surfaces for replay (plan §4.5)."""
