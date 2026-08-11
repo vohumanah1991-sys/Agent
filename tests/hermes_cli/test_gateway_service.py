@@ -261,6 +261,38 @@ class TestGeneratedSystemdUnits:
 
         assert "SoftResourceLimits" not in plist
 
+    @staticmethod
+    def _launchd_exit_timeout(plist: str) -> int:
+        marker = "<key>ExitTimeOut</key>"
+        value = plist.split(marker, 1)[1].split("<integer>", 1)[1]
+        return int(value.split("</integer>", 1)[0])
+
+    @pytest.mark.parametrize("drain_timeout", [0.0, 20.0, 30.0])
+    def test_launchd_exit_timeout_preserves_60_second_minimum(
+        self, drain_timeout, monkeypatch
+    ):
+        monkeypatch.setattr(
+            gateway_cli, "_get_restart_drain_timeout", lambda: drain_timeout
+        )
+
+        assert self._launchd_exit_timeout(gateway_cli.generate_launchd_plist()) == 60
+
+    def test_launchd_exit_timeout_exceeds_configured_drain(self, monkeypatch):
+        monkeypatch.setattr(gateway_cli, "_get_restart_drain_timeout", lambda: 60.0)
+
+        assert self._launchd_exit_timeout(gateway_cli.generate_launchd_plist()) == 90
+
+    def test_launchd_currentness_uses_generated_exit_timeout(self, tmp_path, monkeypatch):
+        plist_path = tmp_path / "ai.hermes.gateway.plist"
+        monkeypatch.setattr(gateway_cli, "get_launchd_plist_path", lambda: plist_path)
+        monkeypatch.setattr(gateway_cli, "_get_restart_drain_timeout", lambda: 60.0)
+        plist_path.write_text(gateway_cli.generate_launchd_plist(), encoding="utf-8")
+
+        assert gateway_cli.launchd_plist_is_current() is True
+
+        monkeypatch.setattr(gateway_cli, "_get_restart_drain_timeout", lambda: 0.0)
+        assert gateway_cli.launchd_plist_is_current() is False
+
 
 
 class TestGatewayStopCleanup:
@@ -2034,4 +2066,3 @@ class TestRetryLaunchctlBootstrapUntilRegistered:
         )
         assert ok is False
         assert list_calls["n"] >= 1
-
