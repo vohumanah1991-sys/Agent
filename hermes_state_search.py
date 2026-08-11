@@ -1074,9 +1074,9 @@ class SessionSearchMixin:
                     msg["tool_calls"] = json.loads(msg["tool_calls"])
                 except (json.JSONDecodeError, TypeError):
                     logger.warning(
-                        "Failed to deserialize tool_calls in get_anchored_view, falling back to []"
+                        "Failed to deserialize tool_calls in get_anchored_view; omitting tool_calls key"
                     )
-                    msg["tool_calls"] = []
+                    msg.pop("tool_calls", None)
             if msg.get("display_metadata") is not None:
                 msg["display_metadata"] = self._decode_display_metadata(msg["display_metadata"])
             return msg

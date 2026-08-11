@@ -356,9 +356,65 @@ def test_sanitize_drops_empty_tool_calls_array():
     assert assistant["content"] == "answer"
 
 
+def test_sanitize_dedup_all_duplicate_tool_calls_drops_empty_array():
+    """Dedup that removes every tool_call must not leave ``tool_calls: []``.
+
+    Live OpenCode Go / DeepSeek 400:
+    Invalid 'messages[N].tool_calls': empty array.
+    The early empty-strip pass is correct, but the later tool_call_id
+    dedup pass can collapse an assistant turn to an empty list and
+    reintroduce the poison key. Final pass must drop the key.
+    """
+    from agent.agent_runtime_helpers import sanitize_api_messages
+
+    messages = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_dup",
+                    "type": "function",
+                    "function": {"name": "terminal", "arguments": "{}"},
+                },
+                {
+                    "id": "call_dup",
+                    "type": "function",
+                    "function": {"name": "terminal", "arguments": "{}"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_dup", "content": "ok"},
+        {
+            "role": "assistant",
+            "content": "done",
+            "tool_calls": [
+                {
+                    "id": "call_dup",
+                    "type": "function",
+                    "function": {"name": "terminal", "arguments": "{}"},
+                },
+            ],
+        },
+    ]
+    out = sanitize_api_messages(list(messages))
+    assistants = [m for m in out if m.get("role") == "assistant"]
+    assert assistants
+    # First assistant keeps one call; second assistant's only call is a
+    # global duplicate of call_dup and must not leave tool_calls: [].
+    last = assistants[-1]
+    assert last.get("content") == "done"
+    assert "tool_calls" not in last or last.get("tool_calls")
+    assert "tool_calls" not in last
 
 
-
+# ── Self-recovery: heal empty-content non-final messages ──────────────────
+# Repro of the production incident: a dead stream persisted an empty-content
+# assistant stub mid-transcript, and every later request 400'd with
+# "all messages must have non-empty content except for the optional final
+# assistant message" (INVALID_REQUEST_BODY). sanitize_api_messages now heals
+# such turns on the per-call copy so the session recovers itself in memory.
 
 
 
