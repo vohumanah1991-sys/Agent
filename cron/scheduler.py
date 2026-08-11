@@ -2711,6 +2711,24 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         clear_session_vars(_ctx_tokens)
         for _var_name in _cron_delivery_vars:
             _VAR_MAP[_var_name].set("")
+        # AGT-141: the background skill/memory review is spawned when the turn ends
+        # and keeps calling the model — and writing — for another 40-100s. It shares
+        # THIS SessionDB, so closing below while it runs sets `_conn = None` under it
+        # and every one of its writes dies on `'NoneType' object has no attribute
+        # 'execute'`, swallowed by a debug-level except in conversation_loop. That is
+        # how a cron pass came to under-report its own cost by 10-15% (gpt-5.4-mini)
+        # to ~27% (claude-sonnet-4-6): the review's calls are real, billed, and were
+        # invisible. Wait for it first, so end_session()'s `ended_at` covers the whole
+        # pass and close() is genuinely the last write.
+        if agent is not None:
+            try:
+                if not agent.wait_for_background_review():
+                    logger.warning(
+                        "Job '%s': background review still running after the wait — "
+                        "closing the session store anyway; its remaining writes will "
+                        "be lost.", job_id)
+            except (Exception, KeyboardInterrupt) as e:
+                logger.debug("Job '%s': background review wait failed: %s", job_id, e)
         if _session_db:
             # Title the cron session from the job (name → short prompt → id) so
             # sidebars/history show a meaningful label instead of the injected

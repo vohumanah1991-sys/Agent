@@ -2012,7 +2012,13 @@ def run_conversation(
                             # Log token persistence failures so they're
                             # visible in agent.log — silent loss here is
                             # the root cause of undercounted analytics.
-                            logger.debug(
+                            # AGT-141: WARNING, not debug. This comment was right
+                            # about the consequence and wrong about the level: at
+                            # debug it is invisible on a normal deployment, and a
+                            # closed session store swallowed every background-review
+                            # write for weeks while cost analytics quietly ran 10-27%
+                            # low. An accounting write that fails must say so.
+                            logger.warning(
                                 "Token persistence failed (session=%s, tokens=%d): %s",
                                 agent.session_id, total_tokens, e,
                             )

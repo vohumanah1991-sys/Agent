@@ -1487,7 +1487,27 @@ class AIAgent:
             review_skills=review_skills,
         )
         t = threading.Thread(target=target, daemon=True, name="bg-review")
+        # AGT-141: keep a handle. The review runs AFTER the turn ends and keeps
+        # writing (token counts, memory, skills), so an owner that tears down
+        # shared per-run state at turn end — the cron runner closes the SQLite
+        # session store — must be able to wait for it. Without a handle it could
+        # only close blind, and every review write then failed on a closed
+        # connection and was swallowed by a debug-level except.
+        self._background_review_thread = t
         t.start()
+
+    def wait_for_background_review(self, timeout: float = 180.0) -> bool:
+        """Block until the background review thread finishes. True if it is done.
+
+        Call before disposing of anything the review shares with this agent (the
+        session store above all). Bounded so a wedged review cannot hang a
+        scheduler; the caller decides what to do with a False.
+        """
+        t = getattr(self, "_background_review_thread", None)
+        if t is None or not t.is_alive():
+            return True
+        t.join(timeout)
+        return not t.is_alive()
 
     def _build_memory_write_metadata(
         self,
