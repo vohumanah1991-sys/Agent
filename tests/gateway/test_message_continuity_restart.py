@@ -289,6 +289,12 @@ class TestNewTopicReplyResolution:
         try:
             mc._db_path = lambda: home / "state.db"
 
+            from hermes_state import SessionDB
+
+            db = SessionDB(db_path=home / "state.db")
+            db.create_session(session_id="sess-new-topic", source="gateway")
+            db.close()
+
             # Pre-seed a new topic session (plan §4): topic/session binding and
             # seed commit precede the visible brief.
             seed = mc.create_continuable_seed(
@@ -306,6 +312,13 @@ class TestNewTopicReplyResolution:
             assert seed["session_id"] == "sess-new-topic"
             obligation_id = seed["obligation_id"]
             assert obligation_id
+            with mc._connect() as conn:  # noqa: SLF001
+                transcript = conn.execute(
+                    "SELECT content FROM messages WHERE id=?",
+                    (seed["transcript_message_row_id"],),
+                ).fetchone()
+            assert transcript is not None
+            assert transcript["content"] == "📋 Topic brief — the delivered message"
 
             # Fake send returns a message id; ACK binds it.
             binding_id = mc.bind_continuable_delivery(

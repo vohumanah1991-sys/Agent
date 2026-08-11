@@ -180,6 +180,63 @@ class TestLiveIngressDispatch:
         assert getattr(event, "_continuity_owner_pid", None) is not None
 
     @pytest.mark.asyncio
+    async def test_duplicate_claim_loser_is_not_dispatched(self):
+        """A second gateway process/provider redelivery that loses the durable
+        event claim must not invoke the model for the same platform event."""
+        mc = _mc()
+        runner, adapter = make_restart_runner()
+
+        from gateway.session_state import SessionState
+
+        runner._session_state = lambda key: SessionState()
+        runner._persist_active_agents = lambda: None
+        runner._begin_session_run_generation = lambda key: 1
+        runner._release_running_agent_state = lambda key: None
+        runner._clear_durable_active_turn = AsyncMock()
+        runner._restore_moa_one_shot = lambda event, key: None
+        runner._restore_pending_one_turn_model_override = lambda key: None
+        runner._release_turn_lease = lambda key, gen: None
+        runner._external_drain_active = False
+        runner._is_user_authorized = lambda source: True
+        runner._post_turn_goal_continuation = AsyncMock()
+
+        agent_runs: list[str] = []
+
+        async def _fake_agent(event, source, quick_key, run_generation):
+            agent_runs.append(event.text)
+            return "duplicate response"
+
+        runner._handle_message_with_agent = _fake_agent
+        source = make_restart_source(chat_id="202-duplicate")
+        event = _event(
+            "deliver exactly once",
+            chat_id="202-duplicate",
+            message_id="m-duplicate",
+        )
+        session_key = runner._session_key_for_source(source)
+        key, inserted = mc.admit_event(
+            event,
+            session_key=session_key,
+            profile_scope="default",
+            sender_scope="u1",
+        )
+        assert inserted is True
+        assert mc.claim_event(
+            key,
+            owner_pid=111,
+            owner_started_at=1,
+            lease_expires_at=time.time() + 60,
+        ) is True
+
+        result = await runner._handle_message(event)
+
+        assert result is None
+        assert agent_runs == []
+        row = mc.get_event(key)
+        assert row["owner_pid"] == 111
+        assert row["state"] == "claimed"
+
+    @pytest.mark.asyncio
     async def test_rewritten_event_mirrors_continuity_to_original(self):
         """The plugin rewrite path replaces the event object; the continuity
         identity must be mirrored back to the ORIGINAL object the adapter

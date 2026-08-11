@@ -49,6 +49,11 @@ def _fresh_db(tmp_path, monkeypatch):
     home.mkdir()
     mc = _mc()  # will raise ModuleNotFoundError at baseline — expected
     monkeypatch.setattr(mc, "_db_path", lambda: home / "state.db")
+    from hermes_state import SessionDB
+
+    db = SessionDB(db_path=home / "state.db")
+    db.create_session(session_id="sess-seed", source="gateway")
+    db.close()
     yield home / "state.db"
 
 
@@ -84,6 +89,14 @@ class TestContinuableSeedAtomicity:
         )
         assert seed["seed_id"]
         assert seed["session_id"] == "sess-seed"
+        with mc._connect() as conn:  # noqa: SLF001
+            transcript = conn.execute(
+                "SELECT id, role, content FROM messages WHERE id=?",
+                (seed["transcript_message_row_id"],),
+            ).fetchone()
+        assert transcript is not None
+        assert transcript["role"] == "user"
+        assert transcript["content"] == "📋 seeded brief"
         obligation_id = seed["obligation_id"]
         assert obligation_id
         # The obligation exists in the delivery ledger as pending.
@@ -140,6 +153,12 @@ class TestContinuableSeedAtomicity:
         assert compensated is True
         # The seed is deactivated: replay sweep must never surface it.
         assert mc.sweep_recoverable(now=time.time()) == []
+        with mc._connect() as conn:  # noqa: SLF001
+            transcript = conn.execute(
+                "SELECT active FROM messages WHERE id=?",
+                (seed["transcript_message_row_id"],),
+            ).fetchone()
+        assert transcript["active"] == 0
         row = _obligation_state(seed["obligation_id"])
         assert row["state"] == "failed"
 

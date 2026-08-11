@@ -10661,24 +10661,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     def _journal_inbound_event(
         self, event: "MessageEvent", source, session_key: str
-    ) -> None:
-        """Durably journal an accepted inbound event (best-effort).
+    ) -> str:
+        """Durably journal and exclusively claim an accepted inbound event.
 
         Called immediately before the agent turn starts.  Admits the event to
         the continuity journal, CAS-claims it with this process's owner stamp,
         and stashes the event key + owner generation on the event object so
         the outbound delivery path can stage/complete it with the same owner.
 
-        Never raises: journal trouble must not block live dispatch.
+        Returns ``claimed`` when dispatch may proceed, ``bypass`` for internal
+        or already-replayed events, ``duplicate`` when another owner won the
+        durable CAS, and ``unavailable`` when journaling failed.  Never raises.
         """
         try:
             if getattr(event, "internal", False):
-                return
+                return "bypass"
             if getattr(event, "_hermes_journal_replay", False):
                 # Already replayed from the journal — do not re-admit.
-                return
+                return "bypass"
             if getattr(event, "_continuity_event_key", None):
-                return
+                return "bypass"
             from gateway import message_continuity as _mc
 
             profile_scope = str(getattr(source, "profile", None) or "default")
@@ -10691,17 +10693,35 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 unrecoverable_no_message_id=not getattr(event, "message_id", None),
             )
             owner_pid, owner_started_at = _mc._owner_stamp()
-            _mc.claim_event(
+            claimed = _mc.claim_event(
                 key,
                 owner_pid=owner_pid,
                 owner_started_at=owner_started_at,
                 lease_expires_at=time.time() + _CONTINUITY_LEASE_SECONDS,
             )
+            if not claimed:
+                row = _mc.get_event(key)
+                if row is not None and row["state"] == "unrecoverable":
+                    logger.warning(
+                        "continuity event is not restart-recoverable: event=%s",
+                        key[:8],
+                    )
+                    return "unavailable"
+                logger.info(
+                    "continuity duplicate suppressed before dispatch: event=%s",
+                    key[:8],
+                )
+                return "duplicate"
             setattr(event, "_continuity_event_key", key)
             setattr(event, "_continuity_owner_pid", owner_pid)
             setattr(event, "_continuity_owner_started_at", owner_started_at)
+            return "claimed"
         except Exception:
-            logger.debug("continuity journal failed for inbound event", exc_info=True)
+            logger.warning(
+                "continuity journal unavailable; refusing unsafe inbound dispatch",
+                exc_info=True,
+            )
+            return "unavailable"
 
     async def _resolve_continuity_reply(
         self, event: "MessageEvent", source
@@ -11105,44 +11125,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     entry.session_key, exc_info=True,
                 )
 
-            # Claim the session slot *before* spawning the task so that an
-            # inbound message arriving between task creation and the task's
-            # first await (where _process_message_background sets the real
-            # sentinel) sees the slot as occupied and queues behind it
-            # instead of spinning up a duplicate AIAgent (#45456).
-            _resume_state = self._session_state(entry.session_key)
-            _resume_state.turn.agent = _AGENT_PENDING_SENTINEL
-            _resume_state.turn.started_ts = time.time()
-            self._persist_active_agents()
-
-            # Empty-text internal event — the _is_resume_pending branch in
-            # _handle_message_with_agent prepends the proper reason-aware,
-            # adapter-aware recovery note before the turn runs. Building the
-            # note HERE (as a non-empty synthetic user event) is wrong: the
-            # default interactive=True phrasing is selected before the
-            # adapter's interactive_resume flag is known, and the non-empty
-            # message then takes the "address the user's NEW message" branch
-            # downstream, persisting interactive "ask what next" guidance as a
-            # user message on non-interactive platforms nobody can answer
-            # (#57056 regression).
-            event = MessageEvent(
-                text="",
-                message_type=MessageType.TEXT,
-                source=source,
-                internal=True,
+            # No journal row means there is no exact accepted event to replay.
+            # This applies to non-interactive adapters too: an empty synthetic
+            # event is still a fabricated user turn and can make the model act
+            # twice. Preserve the marker and wait for a real inbound event.
+            logger.warning(
+                "legacy-resume-unrecoverable: no durable inbound payload for "
+                "session %s; leaving resume marker pending",
+                entry.session_key,
             )
-            task = asyncio.create_task(
-                self._run_startup_resume_event(adapter, event, entry.session_key)
-            )
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-            if getattr(self, "_startup_restore_in_progress", False):
-                tasks = getattr(self, "_startup_restore_tasks", None)
-                if tasks is None:
-                    tasks = []
-                    self._startup_restore_tasks = tasks
-                tasks.append(task)
-            scheduled += 1
+            continue
         if scheduled:
             logger.info(
                 "Scheduled auto-resume for %d restart-interrupted session(s)",
@@ -16537,11 +16529,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Continuity journal: durably record the accepted inbound event BEFORE
         # the agent turn runs so a crash mid-turn can replay the exact event
-        # after restart (authorization-scoped replay). Best-effort — journal
-        # trouble must never block or delay live dispatch. The owner stamp
+        # after restart (authorization-scoped replay). Journal failure and a
+        # lost durable claim both fail closed before model dispatch. The owner stamp
         # stashed on the event is the one every later owner-sensitive
         # transition (model-commit, delivery staging, completion) must match.
-        self._journal_inbound_event(event, source, _quick_key)
+        _journal_status = self._journal_inbound_event(event, source, _quick_key)
+        if _journal_status not in ("claimed", "bypass"):
+            # The session slot was claimed before journaling to close the
+            # in-process admission race. Release it immediately when durable
+            # admission says this process must not dispatch.
+            self._release_running_agent_state(_quick_key)
+            self._release_turn_lease(_quick_key, _run_generation)
+            if _journal_status == "unavailable":
+                return (
+                    "⚠️ I couldn't safely record this message for restart "
+                    "recovery, so I did not process it. Please resend shortly."
+                )
+            return None
         # Mirror continuity identity back onto the ORIGINAL event object when
         # a plugin rewrite replaced it — the adapter's outbound path reads
         # these attrs from the object it passed in.

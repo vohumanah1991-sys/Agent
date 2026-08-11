@@ -1855,6 +1855,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         # the row first (F5).
         thread_seeded = False
         opened_thread_id: Optional[str] = None
+        continuity_seed = None
         if (
             mirror_this_target
             and not in_channel_surface
@@ -1949,9 +1950,8 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     # the seed having committed; the outcome then binds the
                     # returned message id (ACK), compensates (definitive
                     # failure), or marks ambiguous (timeout/assume-delivered).
-                    # Best-effort — seed trouble degrades to the legacy
-                    # mirror path, never blocks delivery.
-                    continuity_seed = None
+                    # Fail closed — a continuable delivery must not become
+                    # visible unless its real transcript seed is durable.
                     if opened_thread_id and runtime_adapter is not None:
                         try:
                             from gateway import message_continuity as _mc
@@ -1993,12 +1993,23 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                     seed_id=seed["seed_id"],
                                 ):
                                     continuity_seed = seed
+                                    thread_seeded = True
+                                else:
+                                    _mc.compensate_continuable_seed(seed["seed_id"])
                         except Exception:
-                            logger.debug(
-                                "Job '%s': continuity seed failed (legacy path)",
+                            logger.error(
+                                "Job '%s': continuity seed failed; refusing "
+                                "continuable delivery",
                                 job["id"], exc_info=True,
                             )
                             continuity_seed = None
+
+                    if opened_thread_id and continuity_seed is None:
+                        adapter_ok = False
+                        target_errors.append(
+                            "continuable delivery refused: durable transcript "
+                            "seed unavailable"
+                        )
 
                     router = DeliveryRouter(config, adapters)
                     route_target = DeliveryTarget(
@@ -2012,17 +2023,20 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     # detection when "thread_id"/"message_thread_id" are absent
                     # from metadata, deriving the routing from target.thread_id
                     # or the explicit direct_messages_topic_id above.
-                    future = safe_schedule_threadsafe(
-                        router._deliver_to_platform(
-                            route_target,
-                            text_to_send,
-                            route_metadata,
-                        ),
-                        loop,
-                    )
+                    future = None
+                    if adapter_ok:
+                        future = safe_schedule_threadsafe(
+                            router._deliver_to_platform(
+                                route_target,
+                                text_to_send,
+                                route_metadata,
+                            ),
+                            loop,
+                        )
                     if future is None:
                         adapter_ok = False
-                        target_errors.append("live adapter event loop scheduling failed")
+                        if not opened_thread_id or continuity_seed is not None:
+                            target_errors.append("live adapter event loop scheduling failed")
                     else:
                         send_result = None
                         timeout_handled = False
@@ -2312,6 +2326,25 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     )
 
         if not delivered:
+            if opened_thread_id:
+                # A dedicated continuation thread is only safe through the
+                # live adapter protocol above, where the durable transcript
+                # seed and provider ACK can be bound. A standalone fallback
+                # could make a visible message with no recoverable binding.
+                if continuity_seed is not None:
+                    try:
+                        from gateway import message_continuity as _mc
+
+                        _mc.compensate_continuable_seed(
+                            continuity_seed["seed_id"]
+                        )
+                    except Exception:
+                        logger.error(
+                            "Job '%s': failed to compensate unsent continuity seed",
+                            job["id"], exc_info=True,
+                        )
+                delivery_errors.extend(target_errors)
+                continue
             if transport is not None and transport.is_relay:
                 # Relay owns the logical destination and its connector owns the
                 # platform credential. A native retry could duplicate delivery

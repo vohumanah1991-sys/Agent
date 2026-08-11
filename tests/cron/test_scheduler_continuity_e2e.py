@@ -38,6 +38,11 @@ def _mc():
 
 
 def _make_adapter(send_result):
+    from hermes_state import SessionDB
+
+    db = SessionDB(db_path=_mc()._db_path())
+    db.create_session(session_id="sess-cron-e2e", source="gateway")
+    db.close()
     adapter = AsyncMock()
     adapter.send.return_value = send_result
     adapter.create_handoff_thread = AsyncMock(return_value="9001")

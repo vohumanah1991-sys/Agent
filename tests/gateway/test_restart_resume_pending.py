@@ -993,17 +993,9 @@ async def test_startup_restore_gate_releases_when_resume_turn_outlives_timeout(
 
 
 @pytest.mark.asyncio
-async def test_scheduler_resume_event_is_empty_text_not_baked_interactive_note():
-    """Regression for the #57056 non-interactive resume regression (review HIGH).
-
-    The scheduler previously built the resume event with
-    ``build_resume_recovery_note(reason=...)`` — interactive=True default —
-    which then took the 'address the user's NEW message' branch downstream and
-    persisted interactive 'ask what next' guidance as a user message on
-    non-interactive platforms nobody can answer. The scheduler must emit an
-    EMPTY-text internal event; the _is_resume_pending branch builds the
-    reason-aware, adapter-aware note at dispatch time.
-    """
+async def test_scheduler_never_synthesizes_blank_legacy_resume_turn():
+    """A legacy resume marker has no durable inbound payload, so startup must
+    leave it pending rather than dispatching a blank synthetic model turn."""
     runner, adapter = make_restart_runner()
     adapter.interactive_resume = False  # non-interactive event source (webhook/API)
     source = make_restart_source(chat_id="webhook-restore")
@@ -1031,11 +1023,7 @@ async def test_scheduler_resume_event_is_empty_text_not_baked_interactive_note()
     scheduled = runner._schedule_resume_pending_sessions()
     await asyncio.sleep(0)
 
-    assert scheduled == 1
+    assert scheduled == 0
     resume_events = [e for e in captured if e.internal]
-    assert resume_events, "expected one internal resume event"
-    assert resume_events[0].text == "", (
-        "scheduler must emit empty text so the adapter-aware note is built "
-        "at dispatch; got a baked note instead"
-    )
-    assert "session was restored" not in resume_events[0].text
+    assert resume_events == []
+    assert pending_entry.resume_pending is True

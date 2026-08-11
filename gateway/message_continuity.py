@@ -1005,13 +1005,38 @@ def create_continuable_seed(
     delivery_kind: str,
     source_label: str,
 ) -> Dict[str, Any]:
-    del source_label
     seed_id = uuid.uuid4().hex
     obligation_id = f"seed-{seed_id}"
-    row_id = int(time.time_ns() & 0x7FFFFFFFFFFFFFFF)
     now = time.time()
     content_hash = _sha256(seed_text)
     with _DB_LOCK, _transaction() as conn:
+        session = conn.execute(
+            "SELECT 1 FROM sessions WHERE id=?",
+            (session_id,),
+        ).fetchone()
+        if session is None:
+            raise ValueError("continuable destination session does not exist")
+        transcript = conn.execute(
+            """INSERT INTO messages
+               (session_id, role, content, timestamp, observed, active,
+                display_kind, display_metadata)
+               VALUES (?, 'user', ?, ?, 0, 1, 'delivery_mirror', ?)""",
+            (
+                session_id,
+                seed_text,
+                now,
+                _canonical_json(
+                    {"mirror": True, "mirror_source": source_label}
+                ),
+            ),
+        )
+        if transcript.lastrowid is None:
+            raise RuntimeError("continuable transcript seed did not return a row id")
+        row_id = int(transcript.lastrowid)
+        conn.execute(
+            "UPDATE sessions SET message_count=message_count+1 WHERE id=?",
+            (session_id,),
+        )
         conn.execute(
             """INSERT INTO gateway_continuable_seeds
                (seed_id, platform, chat_id, thread_id, profile_scope,
@@ -1074,7 +1099,9 @@ def prepare_send(
 def compensate_continuable_seed(seed_id: str) -> bool:
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
-            "SELECT obligation_id FROM gateway_continuable_seeds WHERE seed_id=? AND state='seeded'",
+            """SELECT obligation_id, session_id, transcript_message_row_id
+               FROM gateway_continuable_seeds
+               WHERE seed_id=? AND state='seeded'""",
             (seed_id,),
         ).fetchone()
         if row is None:
@@ -1088,6 +1115,16 @@ def compensate_continuable_seed(seed_id: str) -> bool:
                delivery_state='compensated', updated_at=? WHERE obligation_id=?""",
             (time.time(), row["obligation_id"]),
         )
+        deactivated = conn.execute(
+            "UPDATE messages SET active=0 WHERE id=? AND session_id=? AND active=1",
+            (row["transcript_message_row_id"], row["session_id"]),
+        )
+        if deactivated.rowcount:
+            conn.execute(
+                """UPDATE sessions SET message_count=MAX(message_count-1, 0)
+                   WHERE id=?""",
+                (row["session_id"],),
+            )
         return True
 
 
