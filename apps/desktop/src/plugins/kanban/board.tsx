@@ -293,6 +293,12 @@ function Card({
           {(arc === 'running' || arc === 'stale') && !dragging && !selected && (
             <span aria-hidden className={cn('kanban-arc', arc === 'stale' && 'kanban-arc--stale')} />
           )}
+          {task.project_name && (
+            <span className="inline-flex w-fit items-center gap-1 rounded border border-(--ui-stroke-tertiary) bg-(--ui-bg-base)/60 px-1 py-px text-[0.625rem] leading-tight text-(--ui-text-secondary)">
+              <Codicon name="project" size="0.75rem" />
+              <span className="max-w-40 truncate">{task.project_name}</span>
+            </span>
+          )}
           <span className="line-clamp-2 text-[0.8125rem] font-medium leading-snug text-foreground">
             {task.title || task.id}
           </span>

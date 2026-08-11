@@ -11,6 +11,9 @@ export interface KanbanTask {
   assignee?: null | string
   priority?: number
   tenant?: null | string
+  /** Display name of the task's project scope (resolved server-side from
+   *  project_id; absent when the task has no project). */
+  project_name?: null | string
   created_at?: number
   latest_summary?: null | string
   comment_count?: number

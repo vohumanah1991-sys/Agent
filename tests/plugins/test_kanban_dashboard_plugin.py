@@ -116,6 +116,42 @@ def test_create_task_appears_on_board(client):
     assert "researcher" in data["assignees"]
 
 
+def test_board_payload_includes_project_name(client, monkeypatch, tmp_path):
+    """Cards expose the resolved project display name (None when unset/unknown)."""
+    # Register a first-class project so the backend can resolve its name.
+    from hermes_cli import projects_db as pdb
+
+    with pdb.connect_closing() as conn:
+        pid = pdb.create_project(
+            conn,
+            name="Deal Desk Kanban",
+            slug="deal-desk",
+            primary_path=str(tmp_path / "deal-desk"),
+        )
+    # A task scoped to that project.
+    r = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "Scoped card", "assignee": "researcher", "project_id": pid},
+    )
+    assert r.status_code == 200, r.text
+    # And a task with no project at all.
+    r2 = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "Unscoped card", "assignee": "researcher"},
+    )
+    assert r2.status_code == 200, r2.text
+
+    data = client.get("/api/plugins/kanban/board").json()
+    by_title = {
+        t["title"]: t
+        for col in data["columns"]
+        for t in col["tasks"]
+    }
+    assert by_title["Scoped card"]["project_name"] == "Deal Desk Kanban"
+    assert by_title["Scoped card"]["project_id"] == pid
+    assert by_title["Unscoped card"]["project_name"] is None
+
+
 def test_patch_board_sets_project_directory(client, tmp_path):
     """Board-level default_workdir must be editable after creation."""
     kb.create_board("late-config")
@@ -126,7 +162,6 @@ def test_patch_board_sets_project_directory(client, tmp_path):
         "/api/plugins/kanban/boards/late-config",
         json={"default_workdir": str(project_dir)},
     )
-
     assert response.status_code == 200, response.text
     board = response.json()["board"]
     assert board["default_workdir"] == str(project_dir.resolve())
