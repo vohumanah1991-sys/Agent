@@ -802,6 +802,50 @@ def test_frame_id_fails_closed_when_selected_frame_probe_raises(monkeypatch):
     assert supervisor.cdp_calls == []
 
 
+def test_frame_id_fails_closed_when_guard_activation_probe_raises(monkeypatch):
+    """Activation-probe exception must not fail-open into child CDP."""
+    import tools.browser_tool as bt
+    import tools.browser_supervisor as bs
+
+    def boom_activation(_task_id):
+        raise RuntimeError("ssrf guard activation probe exploded")
+
+    monkeypatch.setattr(bt, "_eval_ssrf_guard_active", boom_activation)
+    monkeypatch.setattr(bt, "_current_page_private_url", lambda task_id: None)
+
+    supervisor = _FakeSupervisor(
+        frame_tree={
+            "top": {
+                "frame_id": "top-1",
+                "url": "https://example.com/",
+                "origin": "https://example.com",
+            },
+            "children": [
+                {
+                    "frame_id": "oopif-public",
+                    "url": "https://example.com/widget",
+                    "origin": "https://example.com",
+                    "session_id": "child-session",
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(bs.SUPERVISOR_REGISTRY, "get", lambda task_id: supervisor)
+
+    result = json.loads(
+        browser_cdp_tool.browser_cdp(
+            method="Runtime.evaluate",
+            params={"expression": "document.body.innerText"},
+            frame_id="oopif-public",
+            task_id="task-1",
+        )
+    )
+
+    assert "error" in result
+    assert "activation probe failed" in result["error"]
+    assert supervisor.cdp_calls == []
+
+
 def test_page_navigate_to_private_url_blocked_before_cdp(monkeypatch):
     calls = []
 

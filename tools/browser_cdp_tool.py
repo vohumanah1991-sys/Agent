@@ -162,10 +162,16 @@ def _browser_cdp_selected_frame_private_guard(
     metadata is still empty (common briefly after Target.attachedToTarget),
     fail closed for non-allowlisted methods instead of dispatching blind.
 
-    Once the SSRF guard is known active, probe failures also fail closed —
+    Guard-activation and URL/origin probe failures also fail closed —
     returning ``None`` here would re-open the public-top / private-child
-    boundary that this path exists to enforce.
+    boundary that this path exists to enforce. Unlike the top-level
+    private-page guard (best-effort for local CDP), selected-frame routing
+    crosses into a model-chosen OOPIF child session and must not dispatch
+    page-content CDP when guard state is unknown.
     """
+    if method in _CDP_PRIVATE_PAGE_ALLOWED_METHODS:
+        return None
+
     try:
         from tools import browser_tool as bt  # type: ignore[import-not-found]
 
@@ -173,15 +179,18 @@ def _browser_cdp_selected_frame_private_guard(
             return None
     except Exception as exc:  # noqa: BLE001
         # Cannot tell whether the cloud/private-network guard is active;
-        # match the top-level private-page guard's best-effort posture.
+        # do not fail-open into a selected child session.
         logger.debug(
             "browser_cdp: selected-frame guard activation probe failed: %s",
             exc,
         )
-        return None
-
-    if method in _CDP_PRIVATE_PAGE_ALLOWED_METHODS:
-        return None
+        return tool_error(
+            "Blocked: selected-frame SSRF guard activation probe failed; "
+            f"raw CDP method {method!r} could expose private page content "
+            "or state.",
+            method=method,
+            cdp_docs=CDP_DOCS_URL,
+        )
 
     try:
         frame_url = str(frame_info.get("url") or "").strip()
