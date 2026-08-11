@@ -1722,6 +1722,32 @@ def _invalidate_update_cache():
         except Exception:
             pass
 
+
+def _carried_local_commit_count(
+    git_cmd: list[str], cwd: Path, target_branch: str
+) -> Optional[int]:
+    """Count commits at ``HEAD`` that the fetched update target lacks.
+
+    This must run before checkout or a divergence reset.  Either action can
+    silently abandon a local hotfix branch, even when the worktree itself is
+    clean because its changes were committed.
+    """
+    try:
+        result = subprocess.run(
+            git_cmd + ["rev-list", "--count", f"origin/{target_branch}..HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode != 0:
+            return None
+        count = int(result.stdout.strip())
+        return count if count >= 0 else None
+    except (OSError, ValueError):
+        return None
+
 def _write_marker_file(path: Path, *, label: str) -> None:
     """Drop an update-recovery breadcrumb. Never raises."""
     if _m()._pytest_owns_live_checkout(path.parent):
@@ -4052,6 +4078,27 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 print("✗ Failed to fetch updates from origin.")
                 if stderr:
                     print(f"  {stderr.splitlines()[0]}")
+            sys.exit(1)
+
+        carried_commits = _carried_local_commit_count(
+            git_cmd, _m().PROJECT_ROOT, branch
+        )
+        if carried_commits is None:
+            print(
+                "✗ Could not verify whether this checkout carries local commits. "
+                "Update aborted before branch switching or reset."
+            )
+            sys.exit(1)
+        if carried_commits:
+            print(
+                f"✗ Update refused: HEAD contains {carried_commits} carried local "
+                f"commit(s) not reachable from origin/{branch}."
+            )
+            print(
+                "  Switching branches or resetting to the update target could discard "
+                "required local fixes. Publish, merge, or explicitly preserve those "
+                "commits before updating."
+            )
             sys.exit(1)
 
         # Get current branch (returns literal "HEAD" when detached)

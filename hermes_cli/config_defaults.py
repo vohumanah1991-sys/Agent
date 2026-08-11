@@ -2909,6 +2909,11 @@ DEFAULT_CONFIG = {
         #               ignored paths — node_modules, venv, build outputs —
         #               are never touched.
         "non_interactive_local_changes": "stash",
+        # Gateway /update compatibility gate. When false, an inbound chat
+        # cannot replace the checkout or initiate its own restart; use an
+        # external trusted release process instead. Kept true by default so
+        # existing upstream gateway installations retain their behavior.
+        "gateway_apply_enabled": True,
         # Refresh an already-installed cua-driver during `hermes update`.
         # The refresh is best-effort and macOS-only. Turn this off if the
         # upstream installer is not appropriate for the machine, for example

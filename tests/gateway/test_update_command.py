@@ -47,9 +47,32 @@ class TestHandleUpdateCommand:
     """Tests for GatewayRunner._handle_update_command."""
 
     @pytest.mark.asyncio
-    async def test_no_git_directory(self, tmp_path):
-        """Returns an error when .git does not exist."""
+    async def test_refuses_gateway_update_without_writing_or_spawning(self, tmp_path):
+        """A gateway chat must not replace the checkout it is executing from."""
         runner = _make_runner()
+        runner._read_user_config = lambda: {
+            "updates": {"gateway_apply_enabled": False}
+        }
+        event = _make_event()
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+
+        with patch("gateway.run._hermes_home", hermes_home), \
+             patch("subprocess.Popen") as popen:
+            result = await runner._handle_update_command(event)
+
+        assert "external trusted release process" in result
+        popen.assert_not_called()
+        assert not (hermes_home / ".update_pending.json").exists()
+        assert not (hermes_home / ".update_exit_code").exists()
+
+    @pytest.mark.asyncio
+    async def test_refusal_precedes_git_repository_checks(self, tmp_path):
+        """The gateway rejects /update without inspecting a mutable checkout."""
+        runner = _make_runner()
+        runner._read_user_config = lambda: {
+            "updates": {"gateway_apply_enabled": False}
+        }
         event = _make_event()
         # Point _hermes_home to tmp_path and project_root to a dir without .git
         fake_root = tmp_path / "project"
@@ -64,6 +87,9 @@ class TestHandleUpdateCommand:
 
         # Simpler approach — mock at method level using a wrapper
         runner = _make_runner()
+        runner._read_user_config = lambda: {
+            "updates": {"gateway_apply_enabled": False}
+        }
 
         with patch("gateway.run._hermes_home", tmp_path):
             # The handler does Path(__file__).parent.parent.resolve()
@@ -87,7 +113,7 @@ class TestHandleUpdateCommand:
             with patch("gateway.slash_commands.__file__", fake_file):
                 result = await runner._handle_update_command(event)
 
-        assert "Not a git repository" in result
+        assert "external trusted release process" in result
 
 
     @pytest.mark.asyncio
@@ -105,9 +131,12 @@ class TestHandleUpdateCommand:
 
 
     @pytest.mark.asyncio
-    async def test_writes_pending_marker(self, tmp_path):
-        """Writes .update_pending.json with correct platform and chat info."""
+    async def test_does_not_write_pending_marker(self, tmp_path):
+        """A refusal leaves no gateway update IPC state behind."""
         runner = _make_runner()
+        runner._read_user_config = lambda: {
+            "updates": {"gateway_apply_enabled": False}
+        }
         event = _make_event(platform=Platform.TELEGRAM, chat_id="99999")
         event.message_id = "m-update"
 
@@ -127,20 +156,18 @@ class TestHandleUpdateCommand:
             result = await runner._handle_update_command(event)
 
         pending_path = hermes_home / ".update_pending.json"
-        assert pending_path.exists()
-        data = json.loads(pending_path.read_text())
-        assert data["platform"] == "telegram"
-        assert data["chat_id"] == "99999"
-        assert data["chat_type"] == "dm"
-        assert data["message_id"] == "m-update"
-        assert "timestamp" in data
+        assert not pending_path.exists()
         assert not (hermes_home / ".update_exit_code").exists()
+        assert "external trusted release process" in result
 
 
     @pytest.mark.asyncio
-    async def test_fallback_when_no_setsid(self, tmp_path):
-        """Falls back to start_new_session=True when setsid is not available."""
+    async def test_does_not_spawn_when_no_setsid(self, tmp_path):
+        """Refusal does not fall back to a detached gateway-owned updater."""
         runner = _make_runner()
+        runner._read_user_config = lambda: {
+            "updates": {"gateway_apply_enabled": False}
+        }
         event = _make_event()
 
         fake_root = tmp_path / "project"
@@ -167,15 +194,8 @@ class TestHandleUpdateCommand:
              patch("subprocess.Popen", mock_popen):
             result = await runner._handle_update_command(event)
 
-        # Verify plain bash -c fallback (no nohup, no setsid)
-        call_args = mock_popen.call_args[0][0]
-        assert call_args[0] == "bash"
-        assert "nohup" not in call_args[2]
-        assert ".update_exit_code" in call_args[2]
-        # start_new_session=True should be in kwargs
-        call_kwargs = mock_popen.call_args[1]
-        assert call_kwargs.get("start_new_session") is True
-        assert "Starting Hermes update" in result
+        mock_popen.assert_not_called()
+        assert "external trusted release process" in result
 
 
 # ---------------------------------------------------------------------------
