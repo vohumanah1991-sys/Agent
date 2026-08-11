@@ -42,6 +42,7 @@ def ensure_schema(conn: Any) -> None:
         CREATE TABLE IF NOT EXISTS kanban_board_incidents (
             incident_id TEXT PRIMARY KEY,
             fingerprint TEXT NOT NULL,
+            material_hash TEXT NOT NULL DEFAULT '',
             generation INTEGER NOT NULL,
             condition TEXT NOT NULL,
             task_id TEXT,
@@ -69,6 +70,10 @@ def ensure_schema(conn: Any) -> None:
     if "delivery_claimed_at" not in columns:
         conn.execute(
             "ALTER TABLE kanban_board_incidents ADD COLUMN delivery_claimed_at INTEGER"
+        )
+    if "material_hash" not in columns:
+        conn.execute(
+            "ALTER TABLE kanban_board_incidents ADD COLUMN material_hash TEXT NOT NULL DEFAULT ''"
         )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_board_incident_delivery "
@@ -126,6 +131,7 @@ def upsert_incident(
     *,
     condition: str,
     stable_key: str,
+    material_key: Optional[str] = None,
     summary: str,
     task_id: Optional[str] = None,
     run_id: Optional[int] = None,
@@ -136,14 +142,20 @@ def upsert_incident(
     ensure_schema(conn)
     ts = int(time.time() if now is None else now)
     fingerprint = _fingerprint(condition, stable_key)
+    material_hash = hashlib.sha256(
+        str(material_key if material_key is not None else stable_key).encode()
+    ).hexdigest()
     summary = redact_sensitive_text(str(summary or condition), force=True)[:1000]
-    safe_evidence = json.loads(
-        json.dumps(evidence or {}, default=str)
-    )
-    safe_evidence = {
-        str(key): redact_sensitive_text(str(value), force=True)[:1000]
-        for key, value in safe_evidence.items()
-    }
+    def _sanitize(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(key)[:120]: _sanitize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [_sanitize(item) for item in value[:100]]
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        return redact_sensitive_text(str(value), force=True)[:1000]
+
+    safe_evidence = _sanitize(json.loads(json.dumps(evidence or {}, default=str)))
     encoded = json.dumps(safe_evidence, sort_keys=True)
     with conn:
         existing = conn.execute(
@@ -152,12 +164,23 @@ def upsert_incident(
             "ORDER BY generation DESC LIMIT 1",
             (fingerprint,),
         ).fetchone()
+        if (
+            existing is not None
+            and existing["state"] == "acknowledged"
+            and str(existing["material_hash"] or "") != material_hash
+        ):
+            conn.execute(
+                "UPDATE kanban_board_incidents SET state = 'resolved', resolved_at = ? "
+                "WHERE incident_id = ?",
+                (ts, existing["incident_id"]),
+            )
+            existing = None
         if existing is not None:
             conn.execute(
                 "UPDATE kanban_board_incidents SET last_seen = ?, occurrences = occurrences + 1, "
-                "summary = ?, evidence = ?, run_id = COALESCE(?, run_id) "
+                "summary = ?, evidence = ?, material_hash = ?, run_id = COALESCE(?, run_id) "
                 "WHERE incident_id = ?",
-                (ts, summary, encoded, run_id, existing["incident_id"]),
+                (ts, summary, encoded, material_hash, run_id, existing["incident_id"]),
             )
             return get_incident(conn, existing["incident_id"])  # type: ignore[return-value]
         previous = conn.execute(
@@ -169,12 +192,13 @@ def upsert_incident(
         incident_id = f"ki_{fingerprint[:12]}_{generation}"
         conn.execute(
             "INSERT INTO kanban_board_incidents "
-            "(incident_id, fingerprint, generation, condition, task_id, run_id, "
+            "(incident_id, fingerprint, material_hash, generation, condition, task_id, run_id, "
             "summary, evidence, state, delivery_state, occurrences, first_seen, last_seen) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 'pending', 1, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 'pending', 1, ?, ?)",
             (
                 incident_id,
                 fingerprint,
+                material_hash,
                 generation,
                 condition,
                 task_id,
@@ -304,7 +328,7 @@ def _latest_block(conn: Any, task_id: str) -> tuple[Optional[int], str]:
 
 def _open(
     conn: Any,
-    active: set[str],
+    active: dict[tuple[str, str], list[dict[str, Any]]],
     *,
     condition: str,
     stable_key: str,
@@ -314,17 +338,16 @@ def _open(
     evidence: dict[str, Any],
     now: int,
 ) -> None:
-    incident = upsert_incident(
-        conn,
-        condition=condition,
-        stable_key=stable_key,
-        summary=summary,
-        task_id=task_id,
-        run_id=run_id,
-        evidence=evidence,
-        now=now,
+    """Collect one candidate; scanner flushes one aggregate per board condition."""
+    del conn, now
+    active.setdefault((condition, stable_key), []).append(
+        {
+            "summary": summary,
+            "task_id": task_id,
+            "run_id": run_id,
+            "evidence": evidence,
+        }
     )
-    active.add(incident.fingerprint)
 
 
 def scan_board_incidents(
@@ -338,7 +361,7 @@ def scan_board_incidents(
     """Detect only conditions that have no safe autonomous next action."""
     ensure_schema(conn)
     ts = int(time.time() if now is None else now)
-    active: set[str] = set()
+    active: dict[tuple[str, str], list[dict[str, Any]]] = {}
     rows = conn.execute(
         "SELECT id, title, assignee, status, block_kind, block_recurrences, "
         "consecutive_failures, current_run_id FROM tasks "
@@ -416,6 +439,8 @@ def scan_board_incidents(
                 now=ts,
             )
 
+        if task["status"] not in {"blocked", "triage", "review"}:
+            continue
         judge = conn.execute(
             "SELECT json_extract(payload, '$.fingerprint') AS fingerprint, COUNT(*) AS n, "
             "MAX(id) AS event_id FROM task_events "
@@ -439,8 +464,47 @@ def scan_board_incidents(
                 now=ts,
             )
 
-    reconcile_incidents(conn, active_fingerprints=active, now=ts)
-    return active
+    active_fingerprints: set[str] = set()
+    for (condition, stable_key), candidates in sorted(active.items()):
+        material_rows = sorted(
+            {
+                json.dumps(
+                    {
+                        "task_id": item["task_id"],
+                        "run_id": item["run_id"],
+                        "evidence": item["evidence"],
+                    },
+                    sort_keys=True,
+                    default=str,
+                )
+                for item in candidates
+            }
+        )
+        decoded = [json.loads(item) for item in material_rows]
+        lead = candidates[0]
+        count = len(decoded)
+        summary = str(lead["summary"])
+        if count > 1:
+            summary = f"{count} tasks require attention for {condition.replace('_', ' ')}"
+        incident = upsert_incident(
+            conn,
+            condition=condition,
+            stable_key=stable_key,
+            material_key=json.dumps(decoded, sort_keys=True),
+            summary=summary,
+            task_id=lead["task_id"] if count == 1 else None,
+            run_id=lead["run_id"] if count == 1 else None,
+            evidence={
+                "count": count,
+                "task_ids": [item.get("task_id") for item in decoded],
+                "details": decoded,
+            },
+            now=ts,
+        )
+        active_fingerprints.add(incident.fingerprint)
+
+    reconcile_incidents(conn, active_fingerprints=active_fingerprints, now=ts)
+    return active_fingerprints
 
 
 def format_incident_message(board: str, incident: BoardIncident) -> str:

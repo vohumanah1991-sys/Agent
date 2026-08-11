@@ -27536,16 +27536,37 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                 "Replacing existing gateway instance (PID %d) with --replace.",
                 existing_pid,
             )
+            # Hold the one profile lifecycle owner from receipt issuance until
+            # the replaced process is confirmed gone. This prevents another
+            # lifecycle command from overwriting the takeover authorization in
+            # the marker-to-signal window.
+            from hermes_cli.lifecycle_lock import LifecycleLock
+            takeover_lifecycle_lock = LifecycleLock()
+            if not takeover_lifecycle_lock.acquire():
+                logger.error(
+                    "Cannot replace gateway PID %d: another lifecycle operation owns the lock.",
+                    existing_pid,
+                )
+                return False
             # Record a takeover marker so the target's shutdown handler
             # recognises its SIGTERM as a planned takeover and exits 0
             # (rather than exit 1, which would trigger systemd's
-            # Restart=on-failure and start a flap loop against us).
-            # Best-effort — proceed even if the write fails.
+            # Restart=on-failure and start a flap loop). Receipt persistence is
+            # mandatory: never signal if durable authorization cannot be written.
             try:
                 from gateway.status import write_takeover_marker
-                write_takeover_marker(existing_pid)
+                marker_written = write_takeover_marker(existing_pid)
             except Exception as e:
-                logger.debug("Could not write takeover marker: %s", e)
+                logger.error("Could not authorize gateway takeover: %s", e)
+                takeover_lifecycle_lock.release()
+                return False
+            if not marker_written:
+                logger.error(
+                    "Could not authorize gateway takeover for PID %d; refusing to signal it.",
+                    existing_pid,
+                )
+                takeover_lifecycle_lock.release()
+                return False
             # Snapshot the old gateway's child processes BEFORE signalling it:
             # once it exits, orphans are reparented and can no longer be found
             # by a parent walk. On POSIX, adapter subprocesses that outlive
@@ -27573,6 +27594,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                     clear_takeover_marker()
                 except Exception:
                     pass
+                takeover_lifecycle_lock.release()
                 return False
             # Wait up to 10 seconds for the old process to exit.
             # ``os.kill(pid, 0)`` on Windows is NOT a no-op — use the
@@ -27619,6 +27641,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                         clear_takeover_marker()
                     except Exception:
                         pass
+                    takeover_lifecycle_lock.release()
                     return False
             # Old gateway confirmed dead — reap any orphaned child processes
             # it left behind (POSIX; mirrors Windows taskkill /T tree-kill).
@@ -27662,6 +27685,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                     logger.info("Released %d stale scoped lock(s) from old gateway.", _released)
             except Exception:
                 pass
+            takeover_lifecycle_lock.release()
         else:
             hermes_home = str(get_hermes_home())
             logger.error(

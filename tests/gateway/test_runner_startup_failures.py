@@ -159,6 +159,39 @@ async def test_start_gateway_replace_aborts_when_force_killed_pid_still_alive(
 
 
 @pytest.mark.asyncio
+async def test_start_gateway_replace_refuses_unreceipted_signal(monkeypatch, tmp_path):
+    """A failed durable takeover receipt must prevent every signal to the target."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    signals = []
+
+    class _RunnerShouldNotStart:
+        def __init__(self, config):
+            raise AssertionError("replacement must not start without authorization")
+
+    monkeypatch.setattr("gateway.status.get_running_pid", lambda: 42)
+    monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 1)
+    monkeypatch.setattr("gateway.status.write_takeover_marker", lambda pid: False)
+    monkeypatch.setattr(
+        "gateway.status.terminate_pid",
+        lambda pid, force=False: signals.append((pid, force)),
+    )
+    monkeypatch.setattr("gateway.run.GatewayRunner", _RunnerShouldNotStart)
+    monkeypatch.setattr("tools.skills_sync.sync_skills", lambda quiet=True: None)
+    monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
+
+    from gateway.run import start_gateway
+    from hermes_cli.lifecycle_lock import lifecycle_lock_owned_by_current_thread
+
+    ok = await start_gateway(config=GatewayConfig(), replace=True, verbosity=None)
+
+    assert ok is False
+    assert signals == []
+    assert not lifecycle_lock_owned_by_current_thread(
+        tmp_path / "gateway" / "lifecycle.lock"
+    )
+
+
+@pytest.mark.asyncio
 async def test_start_gateway_replace_writes_takeover_marker_before_sigterm(
     monkeypatch, tmp_path
 ):

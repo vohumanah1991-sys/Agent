@@ -158,6 +158,74 @@ def test_scanner_only_escalates_unresolvable_conditions(conn) -> None:
     assert active == {pending[0].fingerprint}
 
 
+def test_acknowledged_condition_reopens_only_for_materially_changed_task_set(conn) -> None:
+    from hermes_cli import kanban_board_incidents as incidents
+    from hermes_cli.kanban_supervisor import resolve_adaptive_supervisor_config
+
+    cfg = resolve_adaptive_supervisor_config({"kanban": {"adaptive_supervisor": {}}})
+
+    def _blocked(title: str) -> str:
+        task_id = kb.create_task(conn, title=title, assignee="devbuilder")
+        run = kb.claim_task(conn, task_id, claimer="devbuilder:test")
+        assert run
+        assert kb.block_task(
+            conn,
+            task_id,
+            reason="operator input required",
+            kind="needs_input",
+            expected_run_id=run.current_run_id,
+        )
+        return task_id
+
+    first_task = _blocked("First approval")
+    incidents.scan_board_incidents(
+        conn, board="dev-team", adaptive_config=cfg, failure_limit=2, now=500
+    )
+    first = incidents.list_pending_delivery(conn)[0]
+    assert incidents.acknowledge_incident(conn, first.incident_id, actor="isaac", now=501)
+
+    # The unchanged task set stays acknowledged and quiet.
+    incidents.scan_board_incidents(
+        conn, board="dev-team", adaptive_config=cfg, failure_limit=2, now=502
+    )
+    assert incidents.list_pending_delivery(conn) == []
+
+    second_task = _blocked("Second approval")
+    incidents.scan_board_incidents(
+        conn, board="dev-team", adaptive_config=cfg, failure_limit=2, now=503
+    )
+    reopened = incidents.list_pending_delivery(conn)
+    assert len(reopened) == 1
+    assert reopened[0].generation == 2
+    assert set(reopened[0].evidence["task_ids"]) == {first_task, second_task}
+
+
+def test_running_task_does_not_raise_completion_judge_loop_incident(conn) -> None:
+    from hermes_cli import kanban_board_incidents as incidents
+    from hermes_cli.kanban_supervisor import resolve_adaptive_supervisor_config
+
+    task_id = kb.create_task(conn, title="Still evaluating", assignee="devbuilder")
+    run = kb.claim_task(conn, task_id, claimer="devbuilder:test")
+    assert run
+    for _ in range(2):
+        conn.execute(
+            "INSERT INTO task_events(task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, ?, 'completion_judge_rejected', ?, ?)",
+            (
+                task_id,
+                run.current_run_id,
+                json.dumps({"fingerprint": "judge:same"}),
+                550,
+            ),
+        )
+    conn.commit()
+    cfg = resolve_adaptive_supervisor_config({"kanban": {"adaptive_supervisor": {}}})
+    incidents.scan_board_incidents(
+        conn, board="dev-team", adaptive_config=cfg, failure_limit=2, now=551
+    )
+    assert incidents.list_pending_delivery(conn) == []
+
+
 def test_recovery_exhaustion_crash_and_judge_loop_are_deduplicated(conn) -> None:
     from hermes_cli import kanban_board_incidents as incidents
     from hermes_cli.kanban_supervisor import resolve_adaptive_supervisor_config
