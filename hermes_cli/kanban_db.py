@@ -4063,6 +4063,43 @@ def _append_event(
     )
 
 
+def record_completion_judge_rejection(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reason: str,
+    fingerprint: str,
+    expected_run_id: Optional[int] = None,
+) -> int:
+    """Persist one judge rejection and return the same-fingerprint count.
+
+    This is intentionally non-terminal: the caller decides whether a repeated
+    loop must be converted into a human gate.  The active-run CAS prevents a
+    stale worker from manufacturing escalation on a newer run.
+    """
+    from agent.redact import redact_sensitive_text
+
+    safe_reason = redact_sensitive_text(str(reason or ""), force=True)[:1000]
+    with write_txn(conn):
+        run_id = _current_run_id(conn, task_id)
+        if expected_run_id is not None and run_id != expected_run_id:
+            return 0
+        _append_event(
+            conn,
+            task_id,
+            "completion_judge_rejected",
+            {"fingerprint": str(fingerprint), "reason": safe_reason},
+            run_id=run_id,
+        )
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events "
+            "WHERE task_id = ? AND kind = 'completion_judge_rejected' "
+            "AND json_extract(payload, '$.fingerprint') = ?",
+            (task_id, str(fingerprint)),
+        ).fetchone()
+        return int(row["n"] if row else 0)
+
+
 def _end_run(
     conn: sqlite3.Connection,
     task_id: str,

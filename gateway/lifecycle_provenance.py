@@ -1,0 +1,365 @@
+"""Authenticated, durable provenance for gateway lifecycle signals.
+
+A PID marker is coordination, not authority.  This module binds each authorized
+stop/restart/takeover to a short-lived HMAC receipt issued while the caller owns
+the one profile-scoped lifecycle lock.  The target consumes one exact receipt;
+anything else is persisted as an unreceipted signal incident.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from agent.redact import redact_sensitive_text
+from hermes_constants import get_hermes_home
+
+_SCHEMA = 1
+_DEFAULT_TTL_SECONDS = 120
+_ALLOWED_ACTIONS = frozenset({"stop", "restart", "takeover"})
+
+
+class LifecycleAuthorizationError(RuntimeError):
+    """Raised when lifecycle authority cannot be proven."""
+
+
+@dataclass(frozen=True)
+class LifecycleAuthorization:
+    schema: int
+    authorization_id: str
+    action: str
+    actor: str
+    reason: str
+    issuer_pid: int
+    issuer_start_token: str
+    target_pid: int
+    target_start_token: str
+    issued_at: float
+    expires_at: float
+    signature: str
+
+
+def _home(home: Optional[Path] = None) -> Path:
+    return (home or get_hermes_home()).expanduser().resolve()
+
+
+def key_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / "state" / "lifecycle-provenance.key"
+
+
+def _pending_dir(home: Optional[Path] = None) -> Path:
+    return _home(home) / "state" / "lifecycle-receipts" / "pending"
+
+
+def _consumed_dir(home: Optional[Path] = None) -> Path:
+    return _home(home) / "state" / "lifecycle-receipts" / "consumed"
+
+
+def pending_receipt_path(authorization_id: str, home: Optional[Path] = None) -> Path:
+    return _pending_dir(home) / f"{authorization_id}.json"
+
+
+def audit_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / "logs" / "gateway-lifecycle-audit.jsonl"
+
+
+def incident_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / "state" / "gateway-lifecycle-incidents.jsonl"
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, encoded)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temp, path)
+
+
+def _load_or_create_key(home: Optional[Path] = None) -> bytes:
+    path = key_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        fd = None
+    if fd is not None:
+        try:
+            key = secrets.token_bytes(32)
+            os.write(fd, key)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    mode = path.stat().st_mode & 0o777
+    if mode & 0o077:
+        raise LifecycleAuthorizationError(
+            f"lifecycle provenance key has unsafe permissions {oct(mode)}"
+        )
+    key = path.read_bytes()
+    if len(key) < 32:
+        raise LifecycleAuthorizationError("lifecycle provenance key is invalid")
+    return key
+
+
+def _unsigned(payload: dict[str, Any]) -> bytes:
+    body = {key: value for key, value in payload.items() if key != "signature"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _sign(payload: dict[str, Any], key: bytes) -> str:
+    return hmac.new(key, _unsigned(payload), hashlib.sha256).hexdigest()
+
+
+def _start_token(pid: int) -> str:
+    try:
+        from gateway.status import get_process_start_time
+
+        value = get_process_start_time(pid)
+        return "" if value is None else str(value)
+    except Exception:
+        return ""
+
+
+def issue_authorization(
+    *,
+    action: str,
+    target_pid: int,
+    target_start_token: Any,
+    actor: str,
+    reason: str,
+    home: Optional[Path] = None,
+    now: Optional[float] = None,
+    ttl_seconds: int = _DEFAULT_TTL_SECONDS,
+    issuer_pid: Optional[int] = None,
+    issuer_start_token: Optional[Any] = None,
+    require_lifecycle_lock: bool = True,
+) -> LifecycleAuthorization:
+    """Mint and durably persist one signed lifecycle authorization."""
+    if action not in _ALLOWED_ACTIONS:
+        raise LifecycleAuthorizationError(f"unsupported lifecycle action: {action}")
+    if require_lifecycle_lock:
+        from hermes_cli.lifecycle_lock import lifecycle_lock_owned_by_current_thread
+
+        lock_path = _home(home) / "gateway" / "lifecycle.lock"
+        if not lifecycle_lock_owned_by_current_thread(lock_path):
+            raise LifecycleAuthorizationError(
+                "lifecycle authorization requires ownership of lifecycle.lock"
+            )
+    ts = time.time() if now is None else float(now)
+    ttl = max(1, min(600, int(ttl_seconds)))
+    issuer = os.getpid() if issuer_pid is None else int(issuer_pid)
+    payload: dict[str, Any] = {
+        "schema": _SCHEMA,
+        "authorization_id": secrets.token_hex(16),
+        "action": action,
+        "actor": redact_sensitive_text(str(actor or "unknown"), force=True)[:120],
+        "reason": redact_sensitive_text(str(reason or ""), force=True)[:500],
+        "issuer_pid": issuer,
+        "issuer_start_token": str(
+            _start_token(issuer) if issuer_start_token is None else issuer_start_token
+        ),
+        "target_pid": int(target_pid),
+        "target_start_token": str(target_start_token or ""),
+        "issued_at": ts,
+        "expires_at": ts + ttl,
+    }
+    payload["signature"] = _sign(payload, _load_or_create_key(home))
+    receipt = LifecycleAuthorization(**payload)
+    _atomic_json(pending_receipt_path(receipt.authorization_id, home), payload)
+    _append_jsonl(
+        audit_path(home),
+        {
+            "schema": _SCHEMA,
+            "event": "authorized",
+            "authorization_id": receipt.authorization_id,
+            "action": action,
+            "actor": receipt.actor,
+            "target_pid": receipt.target_pid,
+            "target_start_token": receipt.target_start_token,
+            "at": _iso(ts),
+        },
+    )
+    return receipt
+
+
+def validate_authorization(
+    authorization_id: str,
+    *,
+    action: str,
+    target_pid: int,
+    target_start_token: Any,
+    home: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> bool:
+    """Non-destructively verify an exact pending receipt."""
+    path = pending_receipt_path(str(authorization_id or ""), home)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return False
+        signature = str(payload.get("signature") or "")
+        if not hmac.compare_digest(signature, _sign(payload, _load_or_create_key(home))):
+            return False
+        ts = time.time() if now is None else float(now)
+        return (
+            int(payload.get("schema") or 0) == _SCHEMA
+            and payload.get("authorization_id") == authorization_id
+            and payload.get("action") == action
+            and int(payload.get("target_pid") or -1) == int(target_pid)
+            and str(payload.get("target_start_token") or "")
+            == str(target_start_token or "")
+            and ts >= float(payload.get("issued_at") or 0) - 5
+            and ts <= float(payload.get("expires_at") or 0)
+        )
+    except (OSError, ValueError, TypeError, KeyError, LifecycleAuthorizationError):
+        return False
+
+
+def consume_authorization(
+    authorization_id: str,
+    *,
+    action: str,
+    target_pid: int,
+    target_start_token: Any,
+    home: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Optional[LifecycleAuthorization]:
+    """Consume exactly one matching valid receipt; return None on any mismatch."""
+    path = pending_receipt_path(str(authorization_id or ""), home)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        signature = str(payload.get("signature") or "")
+        if not hmac.compare_digest(signature, _sign(payload, _load_or_create_key(home))):
+            return None
+        ts = time.time() if now is None else float(now)
+        if int(payload.get("schema", 0)) != _SCHEMA:
+            return None
+        if payload.get("authorization_id") != authorization_id:
+            return None
+        if payload.get("action") != action:
+            return None
+        if int(payload.get("target_pid")) != int(target_pid):
+            return None
+        if str(payload.get("target_start_token") or "") != str(target_start_token or ""):
+            return None
+        if ts < float(payload.get("issued_at", 0)) - 5 or ts > float(payload.get("expires_at", 0)):
+            return None
+        receipt = LifecycleAuthorization(**payload)
+        destination = _consumed_dir(home) / path.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(path, destination)
+        _append_jsonl(
+            audit_path(home),
+            {
+                "schema": _SCHEMA,
+                "event": "consumed",
+                "authorization_id": receipt.authorization_id,
+                "action": action,
+                "target_pid": int(target_pid),
+                "target_start_token": str(target_start_token or ""),
+                "at": _iso(ts),
+            },
+        )
+        return receipt
+    except (OSError, ValueError, TypeError, KeyError, LifecycleAuthorizationError):
+        return None
+
+
+def record_unreceipted_signal(
+    *,
+    signal_name: str,
+    target_pid: int,
+    target_start_token: Any,
+    home: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> dict[str, Any]:
+    """Persist a visible, sender-agnostic incident for an unauthorized signal."""
+    ts = time.time() if now is None else float(now)
+    payload: dict[str, Any] = {
+        "schema": _SCHEMA,
+        "event": "unreceipted_signal",
+        "incident_id": f"gli_{int(ts * 1_000_000)}_{secrets.token_hex(4)}",
+        "classification": "external_signal_sender_unknown",
+        "signal": str(signal_name),
+        "target_pid": int(target_pid),
+        "target_start_token": str(target_start_token or ""),
+        "at": _iso(ts),
+    }
+    _append_jsonl(incident_path(home), payload)
+    _append_jsonl(audit_path(home), payload)
+    return payload
+
+
+def begin_inband_restart(
+    *, actor: str, reason: str, home: Optional[Path] = None
+) -> tuple[str, Any]:
+    """Authorize a restart and retain exclusive ownership through its drain."""
+    from hermes_cli.lifecycle_lock import LifecycleLock
+
+    lock = LifecycleLock(_home(home) / "gateway" / "lifecycle.lock")
+    if not lock.acquire():
+        raise LifecycleAuthorizationError("another lifecycle operation is active")
+    try:
+        pid = os.getpid()
+        token = _start_token(pid)
+        receipt = issue_authorization(
+            action="restart",
+            target_pid=pid,
+            target_start_token=token,
+            actor=actor,
+            reason=reason,
+            home=home,
+        )
+        consumed = consume_authorization(
+            receipt.authorization_id,
+            action="restart",
+            target_pid=pid,
+            target_start_token=token,
+            home=home,
+        )
+        if consumed is None:
+            raise LifecycleAuthorizationError("restart receipt could not be consumed")
+        return receipt.authorization_id, lock
+    except Exception:
+        lock.release()
+        raise
+
+
+def authorize_inband_restart(*, actor: str, reason: str, home: Optional[Path] = None) -> str:
+    """Compatibility helper for callers that need a receipt but no long drain."""
+    authorization_id, lock = begin_inband_restart(
+        actor=actor,
+        reason=reason,
+        home=home,
+    )
+    lock.release()
+    return authorization_id

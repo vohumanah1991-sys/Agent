@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from hermes_cli.lifecycle_lock import lifecycle_serialized
 from hermes_cli._subprocess_compat import (
     windows_detach_flags,
     windows_detach_flags_without_breakaway,
@@ -1504,7 +1505,12 @@ def start() -> None:
     _report_gateway_start(f"direct spawn (PID {pid})")
 
 
-def _drain_gateway_pid(pid: int, drain_timeout: float) -> bool:
+def _drain_gateway_pid(
+    pid: int,
+    drain_timeout: float,
+    *,
+    lifecycle_action: str = "stop",
+) -> bool:
     """Write the planned-stop marker and wait for the gateway PID to exit.
 
     Windows cannot deliver POSIX signals to a Python asyncio loop
@@ -1525,12 +1531,14 @@ def _drain_gateway_pid(pid: int, drain_timeout: float) -> bool:
     except ImportError:
         return False
 
-    try:
-        write_planned_stop_marker(pid)
-    except Exception:
-        # Best-effort: if the marker can't be written, we have no choice
-        # but to fall through to a hard kill.  Caller decides escalation.
-        pass
+    if not write_planned_stop_marker(
+        pid,
+        action=lifecycle_action,
+        actor=f"Windows gateway {lifecycle_action}",
+    ):
+        raise RuntimeError(
+            f"could not authorize Windows gateway {lifecycle_action}"
+        )
 
     deadline = time.monotonic() + max(drain_timeout, 1.0)
     while time.monotonic() < deadline:
@@ -1595,7 +1603,8 @@ def _collect_gateway_stop_pids(primary_pid: int | None = None) -> list[int]:
     return pids
 
 
-def stop() -> None:
+@lifecycle_serialized("Windows gateway stop")
+def stop(*, lifecycle_action: str = "stop") -> None:
     """Stop the gateway.
 
     Writes the planned-stop marker first so the gateway can drain
@@ -1616,7 +1625,11 @@ def stop() -> None:
     stop_pids = _collect_gateway_stop_pids(pid)
     drained = False
     if pid is not None:
-        drained = _drain_gateway_pid(pid, _windows_stop_drain_timeout())
+        drained = _drain_gateway_pid(
+            pid,
+            _windows_stop_drain_timeout(),
+            lifecycle_action=lifecycle_action,
+        )
 
     stopped_any = drained
     if is_task_registered():
@@ -1663,6 +1676,7 @@ def _wait_for_gateway_absent(timeout_s: float = 30.0, interval_s: float = 0.5) -
     return get_running_pid() is None and not _gateway_pids()
 
 
+@lifecycle_serialized("Windows gateway restart")
 def restart() -> None:
     """Stop the gateway then start it again.
 
@@ -1674,7 +1688,7 @@ def restart() -> None:
     """
     _assert_windows()
 
-    stop()
+    stop(lifecycle_action="restart")
 
     if not _wait_for_gateway_absent(timeout_s=30.0):
         print("⚠ Gateway still present after stop; forcing termination before restart...")

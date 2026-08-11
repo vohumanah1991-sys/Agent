@@ -120,6 +120,19 @@ class LifecycleLock:
         self.release()
 
 
+def lifecycle_lock_owned_by_current_thread(path: Optional[Path] = None) -> bool:
+    """Return whether this thread owns the authoritative lifecycle lock.
+
+    Receipt minting uses this as a fail-closed ownership assertion: a process
+    cannot label a stop/restart as authorized unless the signal and receipt are
+    serialized under the same lock used by every lifecycle mutation.
+    """
+    resolved = (path or _default_path()).resolve()
+    with _owned_lock:
+        owned = _owned.get(resolved)
+        return owned is not None and owned[2] == threading.get_ident()
+
+
 def lifecycle_serialized(operation: str):
     """Decorate a service mutation with the process-wide lifecycle lock."""
     def decorate(func):

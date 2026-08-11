@@ -10487,6 +10487,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def request_restart(self, *, detached: bool = False, via_service: bool = False) -> bool:
         if self._restart_task_started:
             return False
+        try:
+            from gateway.lifecycle_provenance import begin_inband_restart
+
+            (
+                self._restart_authorization_id,
+                self._restart_lifecycle_lock,
+            ) = begin_inband_restart(
+                actor="gateway:SIGUSR1" if via_service else "gateway:/restart",
+                reason="authorized in-band gateway restart",
+            )
+        except Exception as exc:
+            logger.error(
+                "Refusing gateway restart because durable lifecycle provenance "
+                "could not be established: %s",
+                exc,
+            )
+            return False
         self._restart_requested = True
         self._restart_detached = detached
         self._restart_via_service = via_service
@@ -10497,18 +10514,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._draining = True
 
         async def _run_restart() -> None:
-            await self._await_active_work_before_restart()
-            # Launch the detached helper only AFTER the after-turn wait.
-            # Its deadline is drain_timeout+5 and covers stop() teardown —
-            # launching earlier would fire `hermes gateway restart` while
-            # the requesting turn was still running.
-            if detached:
-                try:
-                    await self._launch_detached_restart_command()
-                except Exception as e:
-                    logger.error("Failed to launch detached gateway restart helper: %s", e)
-            await asyncio.sleep(0.05)
-            await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+            try:
+                await self._await_active_work_before_restart()
+                # Launch the detached helper only AFTER the after-turn wait.
+                # Its deadline is drain_timeout+5 and covers stop() teardown —
+                # launching earlier would fire `hermes gateway restart` while
+                # the requesting turn was still running.
+                if detached:
+                    # Hand the authoritative lock to the detached lifecycle
+                    # helper only after the gateway drain is complete. Holding
+                    # it while launching `hermes gateway restart` would make the
+                    # helper correctly fail closed on its own lock acquisition.
+                    lifecycle_lock = getattr(self, "_restart_lifecycle_lock", None)
+                    self._restart_lifecycle_lock = None
+                    if lifecycle_lock is not None:
+                        lifecycle_lock.release()
+                    try:
+                        await self._launch_detached_restart_command()
+                    except Exception as e:
+                        logger.error("Failed to launch detached gateway restart helper: %s", e)
+                await asyncio.sleep(0.05)
+                await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+            finally:
+                lifecycle_lock = getattr(self, "_restart_lifecycle_lock", None)
+                self._restart_lifecycle_lock = None
+                if lifecycle_lock is not None:
+                    lifecycle_lock.release()
 
         # _run_restart is a short-lived self-terminating task (calls stop()
         # then returns).  Don't add it to _background_tasks — _stop_impl
@@ -11867,6 +11898,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # subscriptions owned by the profiles whose adapters it hosts, even
         # when another gateway owns the single dispatcher.
         self._spawn_supervised(self._kanban_notifier_watcher, "kanban_notifier_watcher")
+
+        # Board incidents are separate from task subscriptions: the singleton
+        # dispatcher owner delivers only unresolvable conditions to the existing
+        # Telegram admin/home destination, with persisted deduplication.
+        self._spawn_supervised(
+            self._kanban_board_incident_watcher,
+            "kanban_board_incident_watcher",
+        )
 
         # Start background kanban dispatcher — spawns workers for ready
         # tasks. Gated by `kanban.dispatch_in_gateway` (default True).
@@ -27758,6 +27797,32 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             )
         else:
             _signal_initiated_shutdown = True
+            # A SIGTERM without a matching signed lifecycle receipt is an
+            # operator-visible incident. Never infer the sender from launchd as
+            # parent; preserve the exact evidence and classify it as unknown.
+            try:
+                from gateway.lifecycle_provenance import record_unreceipted_signal
+                from gateway.status import get_process_start_time
+
+                incident = record_unreceipted_signal(
+                    signal_name=(
+                        _shutdown_ctx["signal"]
+                        if _shutdown_ctx
+                        else "SIGTERM/SIGINT"
+                    ),
+                    target_pid=os.getpid(),
+                    target_start_token=get_process_start_time(os.getpid()),
+                )
+                logger.error(
+                    "UNRECEIPTED GATEWAY SIGNAL incident=%s signal=%s "
+                    "target_pid=%s sender=unknown; see %s",
+                    incident.get("incident_id"),
+                    incident.get("signal"),
+                    incident.get("target_pid"),
+                    "state/gateway-lifecycle-incidents.jsonl",
+                )
+            except Exception:
+                logger.exception("Failed to persist unreceipted lifecycle signal incident")
             # Mirror onto the runner so _stop_impl can suppress the
             # gateway_state=stopped persist for unexpected signals
             # (container/s6 SIGTERM on restart, OOM, bare kill) — see

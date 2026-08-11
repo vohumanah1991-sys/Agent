@@ -1566,11 +1566,16 @@ def _reap_unsupervised_gateway_orphans(extra_exclude: set | None = None) -> bool
         return False
 
     reaped = False
+    authorized_orphans: list[int] = []
     for pid in orphans:
         try:
-            write_planned_stop_marker(pid)
+            authorized = write_planned_stop_marker(pid)
         except Exception:
-            pass
+            authorized = False
+        if not authorized:
+            print(f"⚠ Refusing unreceipted SIGTERM for orphan gateway PID {pid}")
+            continue
+        authorized_orphans.append(pid)
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -1584,7 +1589,7 @@ def _reap_unsupervised_gateway_orphans(extra_exclude: set | None = None) -> bool
     # running until a follow-up SIGKILL — wait briefly, then force-kill
     # any survivor so the replacement can bind the port cleanly.
     deadline = time.monotonic() + 5.0
-    survivors = list(orphans)
+    survivors = list(authorized_orphans)
     while survivors and time.monotonic() < deadline:
         survivors = [p for p in survivors if _pid_exists(p)]
         if survivors:
@@ -1598,6 +1603,7 @@ def _reap_unsupervised_gateway_orphans(extra_exclude: set | None = None) -> bool
     return reaped
 
 
+@lifecycle_serialized("gateway process stop")
 def stop_profile_gateway() -> bool:
     """Stop only the gateway for the current profile (HERMES_HOME-scoped).
 
@@ -1630,9 +1636,12 @@ def stop_profile_gateway() -> bool:
     try:
         from gateway.status import write_planned_stop_marker
 
-        write_planned_stop_marker(pid)
+        authorized = write_planned_stop_marker(pid)
     except Exception:
-        pass
+        authorized = False
+    if not authorized:
+        print(f"⚠ Refusing unreceipted SIGTERM for gateway PID {pid}")
+        return False
 
     try:
         os.kill(pid, signal.SIGTERM)
@@ -3451,20 +3460,18 @@ def systemd_start(system: bool = False):
     print(f"✓ {_service_scope_label(system).capitalize()} service started")
 
 
+@lifecycle_serialized("systemd gateway stop")
 def systemd_stop(system: bool = False):
     system = _select_systemd_scope(system)
     if system:
         _require_root_for_system_service("stop")
     _require_service_installed("stop", system=system)
     _sync_hermes_home_from_systemd_unit(system=system)
-    try:
-        from gateway.status import get_running_pid, write_planned_stop_marker
+    from gateway.status import get_running_pid, write_planned_stop_marker
 
-        pid = get_running_pid(cleanup_stale=False)
-        if pid is not None:
-            write_planned_stop_marker(pid)
-    except Exception:
-        pass
+    pid = get_running_pid(cleanup_stale=False)
+    if pid is not None and not write_planned_stop_marker(pid):
+        raise RuntimeError("could not authorize systemd gateway stop")
     try:
         _run_systemctl(
             ["stop", get_service_name()], system=system, check=True, timeout=90
@@ -3479,6 +3486,7 @@ def systemd_stop(system: bool = False):
     print(f"✓ {_service_scope_label(system).capitalize()} service stopped")
 
 
+@lifecycle_serialized("systemd gateway restart")
 def systemd_restart(system: bool = False):
     system = _select_systemd_scope(system)
     if system:
@@ -4560,14 +4568,11 @@ def launchd_start():
 def launchd_stop():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"
-    try:
-        from gateway.status import get_running_pid, write_planned_stop_marker
+    from gateway.status import get_running_pid, write_planned_stop_marker
 
-        pid = get_running_pid(cleanup_stale=False)
-        if pid is not None:
-            write_planned_stop_marker(pid)
-    except Exception:
-        pass
+    pid = get_running_pid(cleanup_stale=False)
+    if pid is not None and not write_planned_stop_marker(pid):
+        raise RuntimeError("could not authorize launchd gateway stop")
     # bootout unloads the service definition so KeepAlive doesn't respawn
     # the process.  A plain `kill SIGTERM` only signals the process — launchd
     # immediately restarts it because KeepAlive is unconditionally true.
