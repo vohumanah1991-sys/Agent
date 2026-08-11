@@ -10886,12 +10886,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _resume_state.turn.started_ts = time.time()
             self._persist_active_agents()
 
-            # Non-interactive event sources have no human who can provide a new
-            # turn.  Preserve their existing recovery behavior, but carry an
-            # explicit non-empty directive rather than a blank synthetic user
-            # event.
+            # Empty-text internal event — the _is_resume_pending branch in
+            # _handle_message_with_agent prepends the proper reason-aware,
+            # adapter-aware recovery note before the turn runs. Building the
+            # note HERE (as a non-empty synthetic user event) is wrong: the
+            # default interactive=True phrasing is selected before the
+            # adapter's interactive_resume flag is known, and the non-empty
+            # message then takes the "address the user's NEW message" branch
+            # downstream, persisting interactive "ask what next" guidance as a
+            # user message on non-interactive platforms nobody can answer
+            # (#57056 regression).
             event = MessageEvent(
-                text=build_resume_recovery_note(reason=entry.resume_reason),
+                text="",
                 message_type=MessageType.TEXT,
                 source=source,
                 internal=True,
