@@ -6,7 +6,8 @@ no stderr chatter.  Just the agent's final text to stdout.
 Toolsets = explicit --toolsets when provided, otherwise whatever the user has
 configured for "cli" in `hermes tools`.
 Rules / memory / AGENTS.md / preloaded skills = same as a normal chat turn.
-Approvals = auto-bypassed (HERMES_YOLO_MODE=1 is set for the call).
+Approvals fail closed by default. Set approvals.oneshot_yolo: true to opt into
+auto-bypass for trusted one-shot environments.
 Working directory = the user's CWD (AGENTS.md etc. resolve from there as usual).
 
 Model / provider selection mirrors `hermes chat`:
@@ -30,6 +31,11 @@ from typing import Optional
 
 from gateway.session_context import declare_stateless_channel
 from hermes_cli.fallback_config import get_fallback_chain
+from hermes_cli.oneshot_policy import (
+    configure_oneshot_approval_policy,
+    current_oneshot_yolo_policy,
+    reset_oneshot_approval_policy,
+)
 
 
 def _normalize_toolsets(toolsets: object = None) -> list[str] | None:
@@ -174,6 +180,30 @@ def run_oneshot(
     toolsets: object = None,
     usage_file: Optional[str] = None,
 ) -> int:
+    """Run one invocation under its explicit approval-policy context."""
+    policy_token = None
+    if current_oneshot_yolo_policy() is None:
+        policy_token = configure_oneshot_approval_policy()
+    try:
+        return _run_oneshot(
+            prompt,
+            model=model,
+            provider=provider,
+            toolsets=toolsets,
+            usage_file=usage_file,
+        )
+    finally:
+        if policy_token is not None:
+            reset_oneshot_approval_policy(policy_token)
+
+
+def _run_oneshot(
+    prompt: str,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+    toolsets: object = None,
+    usage_file: Optional[str] = None,
+) -> int:
     """Execute a single prompt and print only the final content block.
 
     Args:
@@ -216,9 +246,6 @@ def run_oneshot(
         return 2
     use_config_toolsets = _normalize_toolsets(toolsets) is None
 
-    # Auto-approve any shell / tool approvals.  Non-interactive by
-    # definition — a prompt would hang forever.
-    os.environ["HERMES_YOLO_MODE"] = "1"
     os.environ["HERMES_ACCEPT_HOOKS"] = "1"
 
     # One-shot prints a single final response and exits: there is no later turn
@@ -452,7 +479,8 @@ def _run_agent(
             #                HERMES_INTERACTIVE which we never set
             #   - shell-hook approval → auto-approved via HERMES_ACCEPT_HOOKS=1
             #                (set above); also falls back to deny on non-tty
-            #   - dangerous-command approval → bypassed via HERMES_YOLO_MODE=1
+            #   - dangerous-command approval → fail-closed unless the invocation
+            #                policy explicitly enables approvals.oneshot_yolo
             #   - skill secret capture → returns gracefully when no callback set
             clarify_callback=_oneshot_clarify_callback,
         )
