@@ -7799,6 +7799,7 @@ class AIAgent:
             max_iterations=function_args.get("max_iterations"),
             role=function_args.get("role"),
             background=(not _is_subagent),
+            agent=function_args.get("agent"),
             parent_agent=self,
         )
 
