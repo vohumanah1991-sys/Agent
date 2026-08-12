@@ -124,6 +124,121 @@ def _private_page_guard_error(blocked_url: str, method: str) -> str:
     )
 
 
+def _private_address_from_candidates(*candidates: Any) -> Optional[str]:
+    """Return the first private/always-blocked URL-or-origin among candidates."""
+    from tools import browser_tool as bt  # type: ignore[import-not-found]
+
+    for raw in candidates:
+        candidate = str(raw or "").strip()
+        if not candidate:
+            continue
+        if bt._is_always_blocked_url(candidate) or not bt._is_safe_url(candidate):  # type: ignore[attr-defined]
+            return candidate
+    return None
+
+
+class _BrowserCdpFrameGuardBlocked(Exception):
+    """Carry a ready-to-return tool_error JSON across the supervisor loop."""
+
+    def __init__(self, error_json: str):
+        self.error_json = error_json
+        super().__init__(error_json)
+
+
+def _browser_cdp_selected_frame_private_guard(
+    *,
+    task_id: str,
+    method: str,
+    frame_info: Dict[str, Any],
+) -> Optional[str]:
+    """Block page-content CDP calls against a private selected OOPIF frame.
+
+    Top-level ``_current_page_private_url`` is not enough for ``frame_id``
+    routing: a public parent can embed a private OOPIF, and the supervisor
+    dispatches into that child session independently. Navigation/inspection
+    allowlisted methods still pass so the model can leave or inspect tabs.
+
+    When the selected frame already has a child ``session_id`` but URL/origin
+    metadata is still empty (common briefly after Target.attachedToTarget),
+    fail closed for non-allowlisted methods instead of dispatching blind.
+
+    Guard-activation and URL/origin probe failures also fail closed —
+    returning ``None`` here would re-open the public-top / private-child
+    boundary that this path exists to enforce. Unlike the top-level
+    private-page guard (best-effort for local CDP), selected-frame routing
+    crosses into a model-chosen OOPIF child session and must not dispatch
+    page-content CDP when guard state is unknown.
+    """
+    if method in _CDP_PRIVATE_PAGE_ALLOWED_METHODS:
+        return None
+
+    try:
+        from tools import browser_tool as bt  # type: ignore[import-not-found]
+
+        if not bt._eval_ssrf_guard_active(task_id):  # type: ignore[attr-defined]
+            return None
+    except Exception as exc:  # noqa: BLE001
+        # Cannot tell whether the cloud/private-network guard is active;
+        # do not fail-open into a selected child session.
+        logger.debug(
+            "browser_cdp: selected-frame guard activation probe failed: %s",
+            exc,
+        )
+        return tool_error(
+            "Blocked: selected-frame SSRF guard activation probe failed; "
+            f"raw CDP method {method!r} could expose private page content "
+            "or state.",
+            method=method,
+            cdp_docs=CDP_DOCS_URL,
+        )
+
+    try:
+        frame_url = str(frame_info.get("url") or "").strip()
+        frame_origin = str(frame_info.get("origin") or "").strip()
+        blocked = _private_address_from_candidates(frame_url, frame_origin)
+        if blocked:
+            return _private_page_guard_error(blocked, method)
+        # OOPIF session without address metadata: cannot prove the frame is
+        # public, so do not fail-open into page-content CDP.
+        if frame_info.get("session_id") and not frame_url and not frame_origin:
+            return tool_error(
+                "Blocked: selected OOPIF frame has no URL/origin metadata "
+                f"yet; raw CDP method {method!r} could expose private page "
+                "content or state. Retry after browser_snapshot once the "
+                "frame has navigated.",
+                method=method,
+                cdp_docs=CDP_DOCS_URL,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "browser_cdp: selected-frame private-page guard probe failed: %s",
+            exc,
+        )
+        return tool_error(
+            "Blocked: selected-frame private-page guard probe failed; "
+            f"raw CDP method {method!r} could expose private page content "
+            "or state.",
+            method=method,
+            cdp_docs=CDP_DOCS_URL,
+        )
+    return None
+
+
+def _live_selected_frame_info(supervisor: Any, frame_id: str) -> Optional[Dict[str, Any]]:
+    """Return the live frame dict from supervisor ``_frames`` under the lock.
+
+    ``_on_frame_navigated`` updates URL/origin in place while preserving the
+    child ``cdp_session_id``. Copied snapshot()/to_dict() views can therefore
+    go stale between the pre-schedule check and ``_cdp``; the live map is the
+    dispatch-time source of truth.
+    """
+    with supervisor._state_lock:  # type: ignore[attr-defined]
+        raw = supervisor._frames.get(frame_id)  # type: ignore[attr-defined]
+        if raw is None:
+            return None
+        return raw.to_dict()
+
+
 def _browser_cdp_private_guard(
     *,
     task_id: str,
@@ -337,6 +452,17 @@ def _browser_cdp_via_supervisor(
             f"Call browser_snapshot to see current frame_tree."
         )
 
+    # Validate the selected frame (frame_tree hit or raw _frames fallback)
+    # before any child-session dispatch. A public top-level page can embed a
+    # private OOPIF; top-page probing alone would miss that boundary.
+    blocked_frame = _browser_cdp_selected_frame_private_guard(
+        task_id=task_id,
+        method=method,
+        frame_info=frame_info,
+    )
+    if blocked_frame:
+        return blocked_frame
+
     child_sid = frame_info.get("session_id")
     if not child_sid:
         # Not an OOPIF — fall back to top-level session (evaluating at page
@@ -359,12 +485,47 @@ def _browser_cdp_via_supervisor(
         )
 
     async def _do_cdp():
-        return await supervisor._cdp(  # type: ignore[attr-defined]
+        # Re-resolve on the supervisor loop immediately before _cdp().
+        # Page.frameNavigated can replace URL/origin on the same child
+        # session after the copied snapshot check above; dispatch must see
+        # the live address (or fail closed if the frame is gone / metadata-
+        # less / private).
+        live_info = _live_selected_frame_info(supervisor, frame_id)
+        if live_info is None:
+            raise _BrowserCdpFrameGuardBlocked(
+                tool_error(
+                    "Blocked: selected frame is missing or transitioning; "
+                    f"raw CDP method {method!r} could expose private page "
+                    "content or state. Retry after browser_snapshot.",
+                    method=method,
+                    cdp_docs=CDP_DOCS_URL,
+                )
+            )
+        live_blocked = _browser_cdp_selected_frame_private_guard(
+            task_id=task_id,
+            method=method,
+            frame_info=live_info,
+        )
+        if live_blocked:
+            raise _BrowserCdpFrameGuardBlocked(live_blocked)
+        live_sid = live_info.get("session_id")
+        if not live_sid:
+            raise _BrowserCdpFrameGuardBlocked(
+                tool_error(
+                    f"frame_id {frame_id!r} is not an out-of-process iframe "
+                    f"(no dedicated CDP session). For same-origin iframes, use "
+                    f"`browser_cdp(method='Runtime.evaluate', params={{'expression': "
+                    f"\"document.querySelector('iframe').contentDocument.title\"}})` "
+                    f"at the top-level page instead."
+                )
+            )
+        result_msg = await supervisor._cdp(  # type: ignore[attr-defined]
             method,
             params or {},
-            session_id=child_sid,
+            session_id=live_sid,
             timeout=timeout,
         )
+        return result_msg, live_sid
 
     try:
         from agent.async_utils import safe_schedule_threadsafe
@@ -374,7 +535,9 @@ def _browser_cdp_via_supervisor(
                 "CDP call via supervisor failed: loop unavailable",
                 cdp_docs=CDP_DOCS_URL,
             )
-        result_msg = fut.result(timeout=timeout + 2)
+        result_msg, dispatched_sid = fut.result(timeout=timeout + 2)
+    except _BrowserCdpFrameGuardBlocked as blocked:
+        return blocked.error_json
     except Exception as exc:
         return tool_error(
             f"CDP call via supervisor failed: {type(exc).__name__}: {exc}",
@@ -385,7 +548,7 @@ def _browser_cdp_via_supervisor(
         "success": True,
         "method": method,
         "frame_id": frame_id,
-        "session_id": child_sid,
+        "session_id": dispatched_sid,
         "result": result_msg.get("result", {}),
     }
     return json.dumps(payload, ensure_ascii=False)
@@ -426,6 +589,18 @@ def browser_cdp(
     """
     effective_task_id = task_id or "default"
 
+    # Validate params before any path (including frame_id early-return).
+    # A non-dict would AttributeError inside _browser_cdp_private_guard's
+    # (params or {}).get(...); that probe's broad except fail-opens, so
+    # rejecting here keeps the SSRF/private-page boundary fail-closed and
+    # matches the clear input-validation error the stateless path already
+    # returned.
+    call_params: Dict[str, Any] = params or {}
+    if not isinstance(call_params, dict):
+        return tool_error(
+            f"'params' must be an object/dict, got {type(call_params).__name__}"
+        )
+
     # --- Route iframe-scoped calls through the supervisor ---------------
     if frame_id:
         # Same private-page/SSRF boundary as the stateless path below —
@@ -433,7 +608,7 @@ def browser_cdp(
         blocked = _browser_cdp_private_guard(
             task_id=effective_task_id,
             method=method,
-            params=params or {},
+            params=call_params,
         )
         if blocked:
             return blocked
@@ -441,7 +616,7 @@ def browser_cdp(
             task_id=effective_task_id,
             frame_id=frame_id,
             method=method,
-            params=params,
+            params=call_params,
             timeout=timeout,
         )
 
@@ -473,12 +648,6 @@ def browser_cdp(
             "Expected ws://... or wss://... — the /browser connect "
             "resolver should have rewritten this. Check that a Chromium-family "
             "browser is actually listening on the debug port."
-        )
-
-    call_params: Dict[str, Any] = params or {}
-    if not isinstance(call_params, dict):
-        return tool_error(
-            f"'params' must be an object/dict, got {type(call_params).__name__}"
         )
 
     blocked = _browser_cdp_private_guard(
