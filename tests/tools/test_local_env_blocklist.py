@@ -9,7 +9,9 @@ See: https://github.com/NousResearch/hermes-agent/issues/1264
 """
 
 import os
+import sys
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +21,14 @@ from tools.environments.local import (
     _HERMES_PROVIDER_ENV_BLOCKLIST,
     _HERMES_PROVIDER_ENV_FORCE_PREFIX,
 )
+
+
+def _running_venv_site_packages() -> Path:
+    """Independently construct the host-native venv site-packages path."""
+    if sys.platform == "win32":
+        return Path(sys.prefix) / "Lib" / "site-packages"
+    pyver = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+    return Path(sys.prefix) / "lib" / pyver / "site-packages"
 
 
 def _make_fake_popen(captured: dict):
@@ -311,6 +321,608 @@ class TestActiveVenvMarkerStripping:
         from tools.environments.local import _ACTIVE_VENV_MARKER_VARS
         assert "VIRTUAL_ENV" in _ACTIVE_VENV_MARKER_VARS
         assert "CONDA_PREFIX" in _ACTIVE_VENV_MARKER_VARS
+
+
+class TestPythonpathSelectiveStrip:
+    """PYTHONPATH Hermes-owned entry stripping (#74817).
+
+    The Desktop Electron app injects the Hermes repo root and the Hermes
+    venv's site-packages (Python 3.11) into PYTHONPATH.  When this leaks
+    into subprocesses running a different Python (e.g. 3.13), 3.11 C
+    extensions appear on sys.path and crash with ImportError.
+    ``_strip_hermes_owned_pythonpath`` surgically removes only the
+    entries Hermes itself owns (repo root, own venv site-packages),
+    preserving user paths — including user paths whose names merely
+    contain another Python version.
+    """
+
+    def test_hermes_venv_site_packages_stripped(self):
+        """A site-packages entry under the Hermes venv is removed."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        # Construct a path that looks like the Hermes venv site-packages.
+        # Use the running interpreter's version so it hits the Hermes-venv
+        # ownership check, not a user-path case.
+        venv_sp = str(_running_venv_site_packages())
+        env = {
+            "PYTHONPATH": os.pathsep.join([venv_sp, "/home/user/my-lib"]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        assert "PYTHONPATH" in env
+        entries = env["PYTHONPATH"].split(os.pathsep)
+        assert venv_sp not in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_hermes_site_packages_descendant_preserved(self):
+        """Only the exact producer entry is owned; descendants are user paths."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        venv_sp = _running_venv_site_packages()
+        descendant = str(venv_sp / "some-user-path")
+        env = {"PYTHONPATH": os.pathsep.join([descendant, "/home/user/my-lib"])}
+
+        _strip_hermes_owned_pythonpath(env)
+
+        assert env["PYTHONPATH"].split(os.pathsep) == [descendant, "/home/user/my-lib"]
+
+    def test_user_pythonpath_preserved(self):
+        """User PYTHONPATH entries pass through untouched."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+        user_pp = os.pathsep.join(["/opt/my-lib", "/another/path"])
+        env = {"PYTHONPATH": user_pp}
+        _strip_hermes_owned_pythonpath(env)
+        assert env.get("PYTHONPATH") == user_pp
+
+    def test_nix_store_path_without_provenance_preserved(self):
+        """Path shape alone cannot distinguish a Nix user path from Hermes."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        nix_path = "/nix/store/abc123-user-plugin/lib/python3.12/site-packages"
+        env = {"PYTHONPATH": nix_path}
+
+        _strip_hermes_owned_pythonpath(env)
+
+        assert env["PYTHONPATH"] == nix_path
+
+    def test_other_version_site_packages_preserved(self):
+        """A user's pythonX.Y/site-packages entry is preserved even when its
+        version differs from the Hermes backend interpreter.
+
+        The env builder cannot know which Python the child will run, so a
+        user path intended for a child of another version must never be
+        judged against the BACKEND's interpreter version (P2, #74817
+        follow-up).  Regression: prior Check 1 stripped these.
+        """
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+        import sys
+
+        # Use a version different from the running interpreter.
+        running_major = sys.version_info[0]
+        running_minor = sys.version_info[1]
+        other_minor = running_minor + 1 if running_minor < 20 else running_minor - 1
+        other_ver = f"python{running_major}.{other_minor}"
+
+        other_sp = f"/opt/other-venv/lib/{other_ver}/site-packages"
+        env = {
+            "PYTHONPATH": os.pathsep.join([other_sp, "/home/user/my-lib"]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        assert "PYTHONPATH" in env
+        entries = env["PYTHONPATH"].split(os.pathsep)
+        assert other_sp in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_other_major_version_site_packages_preserved(self):
+        """A user's python2.7/site-packages entry is preserved — path
+        ownership, not version, decides stripping (P2, #74817 follow-up).
+        """
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+        env = {
+            "PYTHONPATH": "/old/lib/python2.7/site-packages:/home/user/lib",
+        }
+        _strip_hermes_owned_pythonpath(env)
+        assert "PYTHONPATH" in env
+        entries = env["PYTHONPATH"].split(os.pathsep)
+        assert "/old/lib/python2.7/site-packages" in entries
+        assert "/home/user/lib" in entries
+
+    def test_non_site_packages_python_version_paths_preserved(self):
+        """Paths merely CONTAINING a pythonX.Y component (not site-packages)
+        must never be stripped (P1, #74817 follow-up).  Regression: prior
+        Check 1 deleted these because it keyed on the version component alone.
+        """
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+        user_pp = os.pathsep.join([
+            "/opt/tools/python3.13/bin",
+            "/opt/downloads/python3.13",
+            "/custom/python3.13",
+        ])
+        env = {"PYTHONPATH": user_pp}
+        _strip_hermes_owned_pythonpath(env)
+        assert env.get("PYTHONPATH") == user_pp
+
+    def test_windows_backslash_paths(self):
+        """Windows-style backslash paths are handled for Hermes-owned entries.
+
+        On Windows, os.pathsep is ';'.  We mock it so the test runs
+        correctly on POSIX CI.  On a POSIX host a backslash path is a
+        single path component, so ``Path`` cannot identify it as
+        Hermes-owned — the critical invariant is that user Windows paths
+        (including site-packages paths for another Python version) are
+        never destroyed.  On a real Windows host, Path splits on
+        backslashes and Hermes venv site-packages entries are stripped
+        by the same Hermes-owned check (covered by the Windows-only test
+        below).
+        """
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+        import sys
+
+        pyver = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+        hermes_win = f"C:\\\\Users\\\\u\\\\.hermes\\\\hermes-agent\\\\venv\\\\lib\\\\{pyver}\\\\site-packages"
+        user_win = "D:\\\\user\\\\lib"
+        env = {
+            "PYTHONPATH": ";".join([hermes_win, user_win]),
+        }
+        # Mock os.pathsep to ';' (Windows) just for the strip call.
+        with patch("os.pathsep", ";"):
+            _strip_hermes_owned_pythonpath(env)
+        assert "PYTHONPATH" in env
+        entries = env["PYTHONPATH"].split(";")
+        # Both survive on POSIX: user paths must always be preserved, and
+        # the Hermes-owned check cannot match a backslash path here.
+        assert hermes_win in entries
+        assert user_win in entries
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows path semantics")
+    def test_windows_hermes_owned_paths_stripped(self):
+        """On Windows, a Hermes venv site-packages entry written with
+        backslashes is stripped by the same Hermes-owned check, while a
+        user Windows path is preserved.  Windows-only: POSIX ``Path`` does
+        not split on backslashes, so this cannot be meaningfully simulated
+        on a POSIX host."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        venv_sp = str(_running_venv_site_packages())
+        # Windows form: C:\...\venv\Lib\site-packages (backslashes)
+        hermes_win = venv_sp
+        user_win = "D:\\\\user\\\\lib"
+        env = {
+            "PYTHONPATH": ";".join([hermes_win, user_win]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        entries = env["PYTHONPATH"].split(";")
+        assert hermes_win not in entries
+        assert user_win in entries
+
+    def test_empty_pythonpath_unchanged(self):
+        """An empty PYTHONPATH is a no-op (falsy -> early return)."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+        env = {"PYTHONPATH": ""}
+        _strip_hermes_owned_pythonpath(env)
+        # Empty string is falsy, so the function returns early without
+        # modifying the dict.  The key stays as-is (empty string).
+        assert env.get("PYTHONPATH") == ""
+
+    def test_empty_component_preserved(self):
+        """An empty component means cwd and must survive unchanged."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        user_pp = os.pathsep.join(["/foo", "", "/bar"])
+        env = {"PYTHONPATH": user_pp}
+
+        _strip_hermes_owned_pythonpath(env)
+
+        assert env["PYTHONPATH"] == user_pp
+
+    def test_raw_user_spelling_preserved(self):
+        """The sanitizer does not trim, normalize, or deduplicate user entries."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        user_pp = os.pathsep.join([
+            " /opt/user-lib ",
+            "relative/../lib",
+            "",
+            "/opt/user-lib",
+            "/opt/user-lib",
+        ])
+        env = {"PYTHONPATH": user_pp}
+
+        _strip_hermes_owned_pythonpath(env)
+
+        assert env["PYTHONPATH"] == user_pp
+
+    def test_mixed_ordering_user_and_hermes_preserves_user_order(self):
+        """Mixed entries retain raw user order, including an empty component."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        venv_sp = str(_running_venv_site_packages())
+        local_file = Path(
+            __import__("tools.environments.local", fromlist=["__file__"]).__file__
+        ).resolve()
+        repo_root = str(local_file.parents[2])
+        env = {
+            "PYTHONPATH": os.pathsep.join([
+                "/first/user/lib",
+                repo_root,
+                "",
+                venv_sp,
+                "/second/user/lib",
+            ]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        assert env["PYTHONPATH"].split(os.pathsep) == [
+            "/first/user/lib",
+            "",
+            "/second/user/lib",
+        ]
+
+    def test_base_python_sanitizer_uses_validated_separate_runtime_venv(self, tmp_path, monkeypatch):
+        """A base interpreter strips the exact Windows runtime site-packages.
+
+        This deliberately uses a synthetic Hermes venv separate from the test
+        runner: sys.prefix represents base Python, while validated VIRTUAL_ENV
+        identifies ``<repo>/venv`` as the Hermes runtime producer contract.
+        """
+        import tools.environments.local as local
+
+        repo_root = tmp_path / "hermes-agent"
+        runtime_venv = repo_root / "venv"
+        runtime_sp = runtime_venv / "Lib" / "site-packages"
+        runtime_sp.mkdir(parents=True)
+        (runtime_venv / "pyvenv.cfg").write_text("version = 3.11\n", encoding="utf-8")
+        base_prefix = tmp_path / "base-python"
+        unrelated = "/custom/lib/python3.13/site-packages"
+
+        monkeypatch.setattr(local, "_hermes_repo_root_aliases", (repo_root,))
+        monkeypatch.setattr(local, "_in_venv", False)
+        monkeypatch.setattr(local, "_hermes_site_packages", None)
+        monkeypatch.setattr(local.sys, "prefix", str(base_prefix))
+        monkeypatch.setattr(local.sys, "base_prefix", str(base_prefix))
+
+        env = {
+            "VIRTUAL_ENV": str(runtime_venv),
+            "PYTHONPATH": os.pathsep.join([str(runtime_sp), unrelated]),
+        }
+        result = local._sanitize_subprocess_env(env)
+
+        assert Path(local.sys.prefix) == base_prefix
+        assert runtime_venv != Path(local.sys.prefix)
+        assert result["PYTHONPATH"] == unrelated
+        assert "VIRTUAL_ENV" not in result
+
+    def test_unrelated_virtual_env_is_not_runtime_provenance(self, tmp_path, monkeypatch):
+        """An arbitrary inherited VIRTUAL_ENV cannot claim PYTHONPATH ownership."""
+        import tools.environments.local as local
+
+        repo_root = tmp_path / "hermes-agent"
+        repo_root.mkdir()
+        unrelated_venv = tmp_path / "user-venv"
+        unrelated_sp = unrelated_venv / "Lib" / "site-packages"
+        unrelated_sp.mkdir(parents=True)
+        (unrelated_venv / "pyvenv.cfg").write_text("version = 3.13\n", encoding="utf-8")
+
+        monkeypatch.setattr(local, "_hermes_repo_root_aliases", (repo_root,))
+        monkeypatch.setattr(local, "_in_venv", False)
+        monkeypatch.setattr(local, "_hermes_site_packages", None)
+
+        env = {
+            "VIRTUAL_ENV": str(unrelated_venv),
+            "PYTHONPATH": str(unrelated_sp),
+        }
+        local._strip_hermes_owned_pythonpath(env)
+
+        assert env["PYTHONPATH"] == str(unrelated_sp)
+
+    def test_duplicate_hermes_entries_all_stripped(self):
+        """Every duplicate Hermes-owned entry is removed; user duplicates
+        follow the existing contract (no unrelated dedup)."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        venv_sp = str(_running_venv_site_packages())
+        local_file = Path(
+            __import__("tools.environments.local", fromlist=["__file__"]).__file__
+        ).resolve()
+        repo_root = str(local_file.parents[2])
+        env = {
+            "PYTHONPATH": os.pathsep.join([
+                venv_sp,
+                "/user/lib",
+                venv_sp,  # duplicate Hermes entry
+                "/user/lib",  # duplicate user entry — preserved as-is
+            ]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        pp = env.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert entries == ["/user/lib", "/user/lib"]
+
+    def test_no_pythonpath_key(self):
+        """Missing PYTHONPATH key is a no-op."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+        env = {"PATH": "/usr/bin"}
+        _strip_hermes_owned_pythonpath(env)
+        assert "PYTHONPATH" not in env
+
+    def test_all_entries_stripped_removes_key(self):
+        """If all entries are Hermes-owned and stripped, PYTHONPATH key is
+        removed entirely."""
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        venv_sp = str(_running_venv_site_packages())
+
+        env = {"PYTHONPATH": venv_sp}
+        _strip_hermes_owned_pythonpath(env)
+        assert "PYTHONPATH" not in env
+
+    def test_make_run_env_strips_hermes_venv_pythonpath(self):
+        """_make_run_env strips Hermes venv site-packages from PYTHONPATH."""
+        from tools.environments.local import _make_run_env
+
+        venv_sp = str(_running_venv_site_packages())
+        with patch.dict(os.environ, {
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": os.pathsep.join([venv_sp, "/home/user/my-lib"]),
+        }, clear=True):
+            run_env = _make_run_env({})
+        pp = run_env.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert venv_sp not in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_sanitize_subprocess_env_strips_hermes_venv_pythonpath(self):
+        """_sanitize_subprocess_env strips Hermes venv site-packages."""
+        from tools.environments.local import _sanitize_subprocess_env
+
+        venv_sp = str(_running_venv_site_packages())
+        base = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/user",
+            "PYTHONPATH": os.pathsep.join([venv_sp, "/home/user/my-lib"]),
+        }
+        result = _sanitize_subprocess_env(base)
+        pp = result.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert venv_sp not in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_hermes_subprocess_env_strips_hermes_venv_pythonpath(self):
+        """hermes_subprocess_env strips Hermes venv site-packages."""
+        from tools.environments.local import hermes_subprocess_env
+
+        venv_sp = str(_running_venv_site_packages())
+        with patch.dict(os.environ, {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/user",
+            "PYTHONPATH": os.pathsep.join([venv_sp, "/home/user/my-lib"]),
+        }, clear=True):
+            result = hermes_subprocess_env()
+        pp = result.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert venv_sp not in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_scrub_child_env_strips_hermes_venv_pythonpath(self):
+        """execute_code's _scrub_child_env path: after scrubbing, Hermes venv
+        site-packages entries should be stripped when
+        _strip_hermes_owned_pythonpath is applied (as the spawn path does),
+        while user entries (even for another Python version) are preserved.
+        """
+        from tools.code_execution_tool import _scrub_child_env
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        venv_sp = str(_running_venv_site_packages())
+        other_sp = "/opt/other-venv/lib/python3.99/site-packages"
+        source = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/user",
+            "PYTHONPATH": os.pathsep.join([venv_sp, other_sp, "/home/user/my-lib"]),
+        }
+        scrubbed = _scrub_child_env(source)
+        # The scrubber passes PYTHONPATH through (it's in _SAFE_ENV_PREFIXES).
+        assert "PYTHONPATH" in scrubbed
+        # Now apply the selective strip (as the spawn path does).
+        _strip_hermes_owned_pythonpath(scrubbed)
+        pp = scrubbed.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert venv_sp not in entries
+        assert other_sp in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_repo_root_stripped(self):
+        """The Hermes repo root entry is stripped from PYTHONPATH.
+
+        Electron prepends the *actual* repository root (the directory
+        containing ``tools/``, ``hermes_cli/``, etc.) to PYTHONPATH so the
+        backend can ``import tools``.  This test independently computes that
+        real repo root from the source-file location - three levels up from
+        ``tools/environments/local.py`` - rather than reusing the module
+        constant under test.  That way an off-by-one in ``_hermes_repo_root``
+        (e.g. ``parents[1]`` resolving to ``tools/``) would cause this test
+        to fail instead of silently passing.
+        """
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        # Independently compute the real repo root: local.py lives at
+        # tools/environments/local.py, so the repo root is parents[2].
+        local_file = Path(__import__("tools.environments.local", fromlist=["__file__"]).__file__).resolve()
+        real_repo_root = str(local_file.parents[2])
+
+        env = {
+            "PYTHONPATH": os.pathsep.join([real_repo_root, "/home/user/my-lib"]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        pp = env.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert real_repo_root not in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_repo_root_direct_child_preserved(self):
+        """A direct child of the repo root (depth=1) is PRESERVED.
+
+        Independent audit of every real launcher producer (Electron
+        ``apps/desktop/electron/main.ts``,
+        ``gateway/run.py::_ensure_windows_gateway_venv_imports``,
+        ``cron/scheduler.py::_windows_cron_python_invocation``,
+        ``tui_gateway/host_supervisor.py``) shows they all inject the exact
+        repo root and/or the venv site-packages — none injects
+        ``<repo>/tools`` or another direct child as an independent
+        PYTHONPATH entry.  A user path that merely happens to live under
+        the repo directory must therefore be preserved.
+        """
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        local_file = Path(__import__("tools.environments.local", fromlist=["__file__"]).__file__).resolve()
+        real_repo_root = local_file.parents[2]
+        direct_child = str(real_repo_root / "tools")
+
+        env = {
+            "PYTHONPATH": os.pathsep.join([direct_child, "/home/user/my-lib"]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        pp = env.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert direct_child in entries
+        assert "/home/user/my-lib" in entries
+
+    def test_configured_home_alias_matches_launcher_output(self, tmp_path, monkeypatch):
+        """The real producer spelling is derived and consumed end to end."""
+        import tools.environments.local as local
+        from hermes_cli.gateway_windows import _preserve_hermes_home_path
+
+        physical_home = tmp_path / "physical-home"
+        physical_root = physical_home / "hermes-agent"
+        physical_root.mkdir(parents=True)
+        configured_home = tmp_path / "configured-home"
+        configured_home.symlink_to(physical_home, target_is_directory=True)
+        monkeypatch.setenv("HERMES_HOME", str(configured_home))
+
+        launcher_entry = Path(_preserve_hermes_home_path(physical_root))
+        aliases = local._build_hermes_repo_root_aliases(
+            physical_root.resolve(),
+            physical_root,
+            configured_home,
+        )
+
+        assert launcher_entry == configured_home / "hermes-agent"
+        assert launcher_entry in aliases
+
+        monkeypatch.setattr(local, "_hermes_repo_root_aliases", aliases)
+        nested_user_path = launcher_entry / "user-data"
+        env = {
+            "PYTHONPATH": os.pathsep.join([
+                str(launcher_entry),
+                str(nested_user_path),
+                "/home/user/my-lib",
+            ])
+        }
+        local._strip_hermes_owned_pythonpath(env)
+
+        assert env["PYTHONPATH"].split(os.pathsep) == [
+            str(nested_user_path),
+            "/home/user/my-lib",
+        ]
+
+    def test_deep_path_under_repo_root_preserved(self):
+        """A deeper path under the repo root (depth=2) is preserved.
+
+        ``<repo>/tools/environments`` is depth=2, past the ``depth <= 1``
+        cutoff.  Such a path is not something Electron injects and may be
+        a legitimate user library path, so it must survive the repo-root
+        ownership check.
+        """
+        from tools.environments.local import _strip_hermes_owned_pythonpath
+
+        local_file = Path(__import__("tools.environments.local", fromlist=["__file__"]).__file__).resolve()
+        real_repo_root = local_file.parents[2]
+        deep_path = str(real_repo_root / "tools" / "environments")
+
+        env = {
+            "PYTHONPATH": os.pathsep.join([deep_path, "/home/user/my-lib"]),
+        }
+        _strip_hermes_owned_pythonpath(env)
+        pp = env.get("PYTHONPATH", "")
+        entries = pp.split(os.pathsep) if pp else []
+        assert deep_path in entries
+        assert "/home/user/my-lib" in entries
+
+
+class TestPythonhomeSanitized:
+    """PYTHONHOME must not leak from the Hermes runtime into subprocesses.
+
+    The gateway inherits/sets PYTHONHOME in its process environment; a child
+    interpreter (system Python, another venv, cron no_agent scripts) that
+    inherits it redirects its stdlib search to the Hermes venv and crashes
+    with version-mismatch errors before importing anything (#75018).
+    """
+
+    def test_make_run_env_strips_pythonhome(self):
+        from tools.environments.local import _make_run_env
+        with patch.dict(os.environ, {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/user",
+            "PYTHONHOME": "/opt/hermes-venv",
+        }, clear=True):
+            run_env = _make_run_env({})
+        assert "PYTHONHOME" not in run_env
+
+    def test_sanitize_subprocess_env_strips_pythonhome(self):
+        from tools.environments.local import _sanitize_subprocess_env
+        result = _sanitize_subprocess_env({
+            "PATH": "/usr/bin",
+            "HOME": "/home/user",
+            "PYTHONHOME": "/opt/hermes-venv",
+        })
+        assert "PYTHONHOME" not in result
+
+    def test_hermes_subprocess_env_strips_pythonhome(self):
+        from tools.environments.local import hermes_subprocess_env
+        with patch.dict(os.environ, {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/user",
+            "PYTHONHOME": "/opt/hermes-venv",
+        }, clear=True):
+            result = hermes_subprocess_env()
+        assert "PYTHONHOME" not in result
+
+    def test_build_subprocess_env_strips_pythonhome(self):
+        """cron no_agent children go through build_subprocess_env; the
+        gateway's PYTHONHOME must not reach them (#75018)."""
+        from tools.environments.local import build_subprocess_env
+        with patch.dict(os.environ, {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/user",
+            "PYTHONHOME": "/opt/hermes-venv",
+        }, clear=True):
+            result = build_subprocess_env()
+        assert "PYTHONHOME" not in result
+
+    def test_pythonhome_removed_from_active_venv_markers(self):
+        """PYTHONHOME is part of _ACTIVE_VENV_MARKER_VARS so all builders
+        that iterate it drop the variable."""
+        from tools.environments.local import _ACTIVE_VENV_MARKER_VARS
+        assert "PYTHONHOME" in _ACTIVE_VENV_MARKER_VARS
+
+    def test_build_subprocess_env_no_scrub_preserves_pythonhome(self):
+        """``build_subprocess_env(scrub_secrets=False)`` is the documented
+        byte-for-byte escape hatch: no key is removed, so PYTHONHOME (and
+        everything else) survives there by contract, not by omission.
+
+        Callers that explicitly opt out of scrubbing (git credential flows,
+        secret CLIs) must not have their environment silently altered — this
+        test pins that exception as intentional.
+        """
+        from tools.environments.local import build_subprocess_env
+        base = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/user",
+            "PYTHONHOME": "/opt/hermes-venv",
+            "VIRTUAL_ENV": "/opt/hermes-venv",
+            "SERVICE_TOKEN": "s3cr3t",
+        }
+        result = build_subprocess_env(base, scrub_secrets=False)
+        assert result.get("PYTHONHOME") == "/opt/hermes-venv"
+        assert result.get("VIRTUAL_ENV") == "/opt/hermes-venv"
+        assert result.get("SERVICE_TOKEN") == "s3cr3t"
 
 
 class TestProfileScopedPassthrough:
