@@ -179,3 +179,29 @@ export function groupEntriesByStatus(
 export function toSessionRows(entries: readonly SidebarSessionEntry[]): SidebarListRow[] {
   return entries.map(entry => ({ entry, kind: 'session' }))
 }
+
+// Keep every divider mounted so a collapsed group always has a disclosure the
+// user can reopen. Session rows after a collapsed divider stay hidden until the
+// next divider; the unlabelled recent head above the first divider is unchanged.
+export function filterCollapsedDateGroupRows(
+  rows: readonly SidebarListRow[],
+  collapsedKeys: ReadonlySet<string>
+): SidebarListRow[] {
+  const visible: SidebarListRow[] = []
+  let collapsed = false
+
+  for (const row of rows) {
+    if (row.kind === 'divider') {
+      collapsed = collapsedKeys.has(row.key)
+      visible.push(row)
+
+      continue
+    }
+
+    if (!collapsed) {
+      visible.push(row)
+    }
+  }
+
+  return visible
+}

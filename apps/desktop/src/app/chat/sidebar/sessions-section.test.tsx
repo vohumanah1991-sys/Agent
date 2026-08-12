@@ -12,6 +12,10 @@ afterEach(cleanup)
 vi.mock('@/i18n', () => ({
   useI18n: () => ({
     t: {
+      common: {
+        collapse: 'Collapse',
+        expand: 'Expand'
+      },
       sidebar: {
         dateDivider: {
           earlierThisMonth: 'Earlier this month',

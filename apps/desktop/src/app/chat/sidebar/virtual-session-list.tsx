@@ -30,6 +30,8 @@ interface SessionRowCommonProps {
 export interface VirtualSessionListProps {
   activeSessionId: null | string
   className?: string
+  collapsedDateGroupKeys?: ReadonlySet<string>
+  dateGroupToggleLabel?: (label: string, open: boolean) => string
   /** Hover-revealed control for date dividers (the group-level "+"). */
   dividerAction?: React.ReactNode
   rows: SidebarListRow[]
@@ -37,6 +39,7 @@ export interface VirtualSessionListProps {
   onBranchSession?: (sessionId: string, profile?: string) => void
   onDeleteSession: (sessionId: string) => void
   onResumeSession: (sessionId: string) => void
+  onToggleDateGroup?: (key: string) => void
   onTogglePin: (sessionId: string) => void
   pinned: boolean
   showProfileTags?: boolean
@@ -49,12 +52,15 @@ const OVERSCAN_ROWS = 12
 export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   activeSessionId,
   className,
+  collapsedDateGroupKeys,
+  dateGroupToggleLabel,
   dividerAction,
   rows: listRows,
   onArchiveSession,
   onBranchSession,
   onDeleteSession,
   onResumeSession,
+  onToggleDateGroup,
   onTogglePin,
   pinned,
   showProfileTags = false,
@@ -92,13 +98,25 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
 
     // Dividers are non-sortable, self-measured rows interleaved with sessions.
     if (row.kind === 'divider') {
+      const label = 'label' in row ? row.label : sessionBucketLabel(row.bucket, dividerLabels)
+      const open = !collapsedDateGroupKeys?.has(row.key)
+
       return (
         <SidebarDateDivider
           action={dividerAction}
           data-index={virtualItem.index}
           key={row.key}
-          label={'label' in row ? row.label : sessionBucketLabel(row.bucket, dividerLabels)}
+          label={label}
           ref={virtualizer.measureElement}
+          toggle={
+            onToggleDateGroup && dateGroupToggleLabel
+              ? {
+                  ariaLabel: dateGroupToggleLabel(label, open),
+                  onToggle: () => onToggleDateGroup(row.key),
+                  open
+                }
+              : undefined
+          }
         />
       )
     }

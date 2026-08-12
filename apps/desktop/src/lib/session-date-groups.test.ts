@@ -3,7 +3,12 @@ import { describe, expect, it } from 'vitest'
 import type { SessionInfo } from '@/types/hermes'
 
 import type { SidebarSessionEntry } from './session-branch-tree'
-import { groupEntriesByRecency, toSessionRows } from './session-date-groups'
+import {
+  filterCollapsedDateGroupRows,
+  groupEntriesByRecency,
+  type SidebarListRow,
+  toSessionRows
+} from './session-date-groups'
 
 const session = (id: string, overrides: Partial<SessionInfo> = {}): SessionInfo =>
   ({
@@ -212,5 +217,33 @@ describe('toSessionRows', () => {
       { entry: entries[0], kind: 'session' },
       { entry: entries[1], kind: 'session' }
     ])
+  })
+})
+
+describe('filterCollapsedDateGroupRows', () => {
+  it('keeps every divider while hiding sessions in collapsed labelled groups', () => {
+    const recent = entry(session('recent'))
+    const yesterday = entry(session('yesterday'))
+    const lastWeek = entry(session('last-week'))
+
+    const rows: SidebarListRow[] = [
+      { entry: recent, kind: 'session' },
+      { key: 'yesterday', kind: 'divider', label: 'Yesterday' },
+      { entry: yesterday, kind: 'session' },
+      { key: 'last-week', kind: 'divider', label: 'Last week' },
+      { entry: lastWeek, kind: 'session' }
+    ]
+
+    expect(filterCollapsedDateGroupRows(rows, new Set(['yesterday']))).toEqual([rows[0], rows[1], rows[3], rows[4]])
+  })
+
+  it('does not alter rows when no labelled group is collapsed', () => {
+    const rows: SidebarListRow[] = [
+      { entry: entry(session('recent')), kind: 'session' },
+      { key: 'yesterday', kind: 'divider', label: 'Yesterday' },
+      { entry: entry(session('older')), kind: 'session' }
+    ]
+
+    expect(filterCollapsedDateGroupRows(rows, new Set())).toEqual(rows)
   })
 })
