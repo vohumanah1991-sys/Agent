@@ -85,6 +85,7 @@ from hermes_cli.config import (
     get_hermes_home,
     get_config_path,
     read_raw_config,
+    read_raw_config_strict,
     require_readable_config_before_write,
 )
 from hermes_constants import OPENROUTER_BASE_URL, secure_parent_dir
@@ -1057,6 +1058,36 @@ def _auth_file_path() -> Path:
     return path
 
 
+def profile_global_auth_inheritance_enabled() -> bool:
+    """Return whether the active profile may use global/shared auth sources.
+
+    ``auth.inherit_global`` is intentionally a fail-closed profile boundary.
+    The setting is backward-compatible when absent, but once present only the
+    boolean value ``true`` permits global-root fallback, shared auth state,
+    cross-profile token caches, or ambient credential seeding. Administrator-
+    managed config is applied after the strict profile read, so its leaf value
+    wins exactly as it does for other effective Hermes configuration. Invalid
+    values and unreadable profile configuration deny those paths rather than
+    silently restoring credential authority. Explicit profile-local reads and
+    writes remain permitted.
+    """
+    try:
+        config = read_raw_config_strict() or {}
+        from hermes_cli.managed_scope import apply_managed_overlay
+
+        config = apply_managed_overlay(config)
+    except Exception:
+        return False
+    auth_config = config.get("auth")
+    if "auth" not in config:
+        return True
+    if not isinstance(auth_config, dict):
+        return False
+    if "inherit_global" not in auth_config:
+        return True
+    return auth_config.get("inherit_global") is True
+
+
 def _global_auth_file_path() -> Optional[Path]:
     """Return the global-root auth.json when the process is in profile mode.
 
@@ -1067,6 +1098,8 @@ def _global_auth_file_path() -> Optional[Path]:
 
     See issue #18594 follow-up (credential_pool shadowing).
     """
+    if not profile_global_auth_inheritance_enabled():
+        return None
     try:
         from hermes_constants import get_default_hermes_root
         global_root = get_default_hermes_root()
@@ -1239,7 +1272,16 @@ def _auth_store_lock(
     refresh paths follow this order; violating it risks deadlock
     against a concurrent import on the shared store.
     """
-    auth_path = target_path if target_path is not None else _auth_file_path()
+    active_auth_path = _auth_file_path()
+    auth_path = target_path if target_path is not None else active_auth_path
+    if (
+        target_path is not None
+        and not _same_path(auth_path, active_auth_path)
+        and not profile_global_auth_inheritance_enabled()
+    ):
+        raise AuthError(
+            "Global auth persistence is disabled by auth.inherit_global"
+        )
     lock_path = auth_path.with_suffix(".lock") if target_path is not None else _auth_lock_path()
     with _file_lock(
         lock_path,
@@ -1325,7 +1367,16 @@ def _save_auth_store(auth_store: Dict[str, Any], target_path: Optional[Path] = N
     # specific store — e.g. the global-root write-through for rotating xAI
     # OAuth grants (#43589) — reusing this function's atomic O_EXCL + 0o600
     # write so the root auth.json gets the same TOCTOU-safe treatment.
-    auth_file = target_path if target_path is not None else _auth_file_path()
+    active_auth_file = _auth_file_path()
+    auth_file = target_path if target_path is not None else active_auth_file
+    if (
+        target_path is not None
+        and not _same_path(auth_file, active_auth_file)
+        and not profile_global_auth_inheritance_enabled()
+    ):
+        raise AuthError(
+            "Global auth persistence is disabled by auth.inherit_global"
+        )
     auth_file.parent.mkdir(parents=True, exist_ok=True)
     # Tighten parent dir to 0o700 so siblings can't traverse to creds.
     # No-op on Windows (POSIX mode bits not enforced); ignore failures.
@@ -5347,6 +5398,9 @@ def _nous_shared_store_lock(timeout_seconds: float = AUTH_LOCK_TIMEOUT_SECONDS):
     can't race on the single-use shared refresh token; that helper must
     NOT be called with ``_auth_store_lock`` already held.
     """
+    if not profile_global_auth_inheritance_enabled():
+        yield
+        return
     try:
         lock_path = _nous_shared_store_path().with_suffix(".lock")
     except RuntimeError:
@@ -5408,6 +5462,8 @@ def _write_shared_nous_state(state: Dict[str, Any]) -> None:
     We deliberately omit the runtime ``agent_key`` compatibility field;
     the OAuth tokens are the cross-profile source of truth.
     """
+    if not profile_global_auth_inheritance_enabled():
+        return
     refresh_token = state.get("refresh_token")
     access_token = state.get("access_token")
     if not (isinstance(refresh_token, str) and refresh_token.strip()):
@@ -5472,6 +5528,8 @@ def _read_shared_nous_state() -> Optional[Dict[str, Any]]:
     lacks required fields. Callers should treat ``None`` as "no shared
     credentials available — fall through to device-code".
     """
+    if not profile_global_auth_inheritance_enabled():
+        return None
     try:
         path = _nous_shared_store_path()
     except RuntimeError:
@@ -5497,6 +5555,8 @@ def _read_shared_nous_state() -> Optional[Dict[str, Any]]:
 
 def _clear_shared_nous_state(reason: str) -> None:
     """Remove the shared Nous OAuth store after a terminal token failure."""
+    if not profile_global_auth_inheritance_enabled():
+        return
     try:
         with _nous_shared_store_lock():
             path = _nous_shared_store_path()
@@ -5693,6 +5753,8 @@ def _try_import_shared_nous_state(
     etc.) — caller should then fall through to the normal device-code
     flow.
     """
+    if not profile_global_auth_inheritance_enabled():
+        return None
     try:
         with _nous_shared_store_lock(timeout_seconds=max(timeout_seconds + 5.0, AUTH_LOCK_TIMEOUT_SECONDS)):
             shared = _read_shared_nous_state()
@@ -5883,8 +5945,29 @@ def _agent_key_is_usable(state: Dict[str, Any], min_ttl_seconds: int) -> bool:
 # burst into a single network round-trip; callers that need freshness use
 # separate flows (force_fresh / refresh_nous_oauth_pure) and are unaffected.
 _RESOLVE_TOKEN_CACHE_LOCK = threading.Lock()
-_RESOLVE_TOKEN_CACHE: "tuple[float, str] | None" = None
+_RESOLVE_TOKEN_CACHE: "tuple[_NousAuthStoreIdentity, float, str] | None" = None
 _RESOLVE_TOKEN_CACHE_TTL_S = 5.0
+
+
+def _memoize_nous_access_token(
+    token: str,
+    *,
+    insecure: Optional[bool],
+    ca_bundle: Optional[str],
+) -> None:
+    """Cache a resolved token under the post-persistence auth-store identity."""
+    global _RESOLVE_TOKEN_CACHE
+    if insecure or ca_bundle is not None:
+        return
+    if not profile_global_auth_inheritance_enabled():
+        return
+    cache_identity = _nous_auth_store_identity()
+    with _RESOLVE_TOKEN_CACHE_LOCK:
+        _RESOLVE_TOKEN_CACHE = (
+            cache_identity,
+            time.monotonic(),
+            token,
+        )
 
 
 def resolve_nous_access_token(
@@ -5896,14 +5979,19 @@ def resolve_nous_access_token(
 ) -> str:
     """Resolve a refresh-aware Nous Portal access token for managed tool gateways."""
     global _RESOLVE_TOKEN_CACHE
+    cache_identity = _nous_auth_store_identity()
+    cache_allowed = profile_global_auth_inheritance_enabled()
     # Memo: collapse the startup burst of managed-tool check_fns into one
     # network refresh. Only cache a successful, non-forced resolution for a
     # short window; force_fresh / error paths bypass and don't populate it.
-    if not insecure and ca_bundle is None:
+    if cache_allowed and not insecure and ca_bundle is None:
         with _RESOLVE_TOKEN_CACHE_LOCK:
             if _RESOLVE_TOKEN_CACHE is not None:
-                cached_at, cached_token = _RESOLVE_TOKEN_CACHE
-                if (time.monotonic() - cached_at) < _RESOLVE_TOKEN_CACHE_TTL_S:
+                cached_identity, cached_at, cached_token = _RESOLVE_TOKEN_CACHE
+                if (
+                    cached_identity == cache_identity
+                    and (time.monotonic() - cached_at) < _RESOLVE_TOKEN_CACHE_TTL_S
+                ):
                     return cached_token
     with _provider_state_transaction("nous") as (
         auth_store,
@@ -5965,9 +6053,12 @@ def resolve_nous_access_token(
                 # state reads to reach this return. The token has at least
                 # refresh_skew_seconds (>= 120s) of life here, so a 5s memo
                 # can never serve an expired token.
-                if not insecure and ca_bundle is None:
-                    with _RESOLVE_TOKEN_CACHE_LOCK:
-                        _RESOLVE_TOKEN_CACHE = (time.monotonic(), access_token)
+                if cache_allowed:
+                    _memoize_nous_access_token(
+                        access_token,
+                        insecure=insecure,
+                        ca_bundle=ca_bundle,
+                    )
                 return access_token
 
             if not isinstance(refresh_token, str) or not refresh_token:
@@ -6026,9 +6117,12 @@ def resolve_nous_access_token(
             _save_provider_state_to_source(auth_store, "nous", state, state_source_path)
             _write_shared_nous_state(state)
             resolved = state["access_token"]
-            if not insecure and ca_bundle is None:
-                with _RESOLVE_TOKEN_CACHE_LOCK:
-                    _RESOLVE_TOKEN_CACHE = (time.monotonic(), resolved)
+            if cache_allowed:
+                _memoize_nous_access_token(
+                    resolved,
+                    insecure=insecure,
+                    ca_bundle=ca_bundle,
+                )
             return resolved
 
 
@@ -6208,6 +6302,15 @@ def persist_nous_credentials(
     with _auth_store_lock():
         auth_store = _load_auth_store()
         _save_provider_state(auth_store, "nous", state)
+        suppressed = auth_store.get("suppressed_sources")
+        if isinstance(suppressed, dict):
+            sources = suppressed.get("nous")
+            if isinstance(sources, list) and "device_code" in sources:
+                remaining = [source for source in sources if source != "device_code"]
+                if remaining:
+                    suppressed["nous"] = remaining
+                else:
+                    suppressed.pop("nous", None)
         _save_auth_store(auth_store)
 
     # Mirror to the shared store so a new profile can one-tap import
@@ -6216,7 +6319,7 @@ def persist_nous_credentials(
     # auth.json is still the source of truth).
     _write_shared_nous_state(state)
 
-    pool = load_pool("nous")
+    pool = load_pool("nous", _allow_local_nous_sync=True)
     return next(
         (e for e in pool.entries() if e.source == NOUS_DEVICE_CODE_SOURCE),
         None,
@@ -6641,25 +6744,61 @@ def _snapshot_nous_pool_status() -> Dict[str, Any]:
 # ~350ms even on the failure path, and read-only UI surfaces (`hermes tools`, status panels,
 # subscription-feature checks) call it many times per render — `hermes tools` → "All Platforms"
 # was firing the refresh ~31× during one menu paint, racking up >13s of HTTP and burning
-# single-use refresh tokens. Cache the snapshot for a few seconds, keyed on the auth.json
-# path + mtime so that profile switches do not share a process memo and
-# `hermes auth login/logout/add/remove` invalidate naturally on the next call.
+# single-use refresh tokens. Cache the snapshot for a few seconds, keyed on the
+# local and inherited auth stores plus the strict inheritance verdict so profile
+# switches and policy changes do not share a process memo. Auth writes invalidate
+# naturally through the high-resolution mtime components.
 _NOUS_AUTH_STATUS_CACHE_TTL = 15.0  # seconds
-_nous_auth_status_cache: Optional[Tuple[float, str, Optional[float], Dict[str, Any]]] = None
+_NousAuthStoreIdentity = Tuple[
+    str,
+    Optional[int],
+    bool,
+    Optional[str],
+    Optional[int],
+]
+_nous_auth_status_cache: Optional[
+    Tuple[float, _NousAuthStoreIdentity, Dict[str, Any]]
+] = None
 
 
-def _auth_file_cache_key() -> Tuple[str, Optional[float]]:
+def _auth_file_cache_key() -> Tuple[str, Optional[int]]:
     auth_file = _auth_file_path()
     try:
         auth_file_key = str(auth_file.resolve(strict=False))
     except Exception:
         auth_file_key = str(auth_file)
     try:
-        return auth_file_key, auth_file.stat().st_mtime
+        return auth_file_key, auth_file.stat().st_mtime_ns
     except FileNotFoundError:
         return auth_file_key, None
     except Exception:
         return auth_file_key, None
+
+
+def _nous_auth_store_identity() -> _NousAuthStoreIdentity:
+    """Bind an auth memo to local/global stores and strict policy state."""
+    auth_file_key, mtime_ns = _auth_file_cache_key()
+    inherit_global = profile_global_auth_inheritance_enabled()
+    global_key: Optional[str] = None
+    global_mtime_ns: Optional[int] = None
+    if inherit_global:
+        global_path = _global_auth_file_path()
+        if global_path is not None:
+            try:
+                global_key = str(global_path.resolve(strict=False))
+            except Exception:
+                global_key = str(global_path)
+            try:
+                global_mtime_ns = global_path.stat().st_mtime_ns
+            except (FileNotFoundError, OSError):
+                global_mtime_ns = None
+    return (
+        auth_file_key,
+        mtime_ns,
+        inherit_global,
+        global_key,
+        global_mtime_ns,
+    )
 
 
 def invalidate_nous_auth_status_cache() -> None:
@@ -6683,27 +6822,26 @@ def get_nous_auth_status() -> Dict[str, Any]:
     as a healthy login. If provider state is absent, fall back to the credential
     pool for the just-logged-in / not-yet-promoted case.
 
-    The returned snapshot is memoised for ~15s keyed on the auth.json mtime,
-    so menu/status surfaces that ask repeatedly don't trigger one refresh POST
-    per call. Login/logout flows write to auth.json and therefore invalidate
-    the cache automatically; tests can also call
+    The returned snapshot is memoised for ~15s keyed on local/global auth-store
+    identity and the strict inheritance verdict, so policy/profile changes do
+    not reuse another authority context. Login/logout flows write to auth.json
+    and therefore invalidate the cache automatically; tests can also call
     ``invalidate_nous_auth_status_cache()`` explicitly.
     """
     global _nous_auth_status_cache
     now = time.monotonic()
-    auth_file_key, mtime = _auth_file_cache_key()
+    cache_identity = _nous_auth_store_identity()
     cached = _nous_auth_status_cache
     if cached is not None:
-        cached_at, cached_auth_file_key, cached_mtime, cached_status = cached
+        cached_at, cached_identity, cached_status = cached
         if (
-            cached_auth_file_key == auth_file_key
-            and cached_mtime == mtime
+            cached_identity == cache_identity
             and (now - cached_at) < _NOUS_AUTH_STATUS_CACHE_TTL
         ):
             return dict(cached_status)
 
     status = _compute_nous_auth_status()
-    _nous_auth_status_cache = (now, auth_file_key, mtime, dict(status))
+    _nous_auth_status_cache = (now, cache_identity, dict(status))
     return status
 
 
