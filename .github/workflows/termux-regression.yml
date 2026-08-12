@@ -1,0 +1,64 @@
+name: Termux regression
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/termux-regression.yml"
+      - ".github/workflows/lint.yml"
+      - "apps/desktop/**"
+      - "apps/shared/**"
+      - "hermes_cli/**"
+      - "package.json"
+      - "package-lock.json"
+      - "pyproject.toml"
+      - "scripts/android_wheels.py"
+      - "scripts/check-termux-footguns.py"
+      - "scripts/install-termux.sh"
+      - "scripts/termux_requirements.py"
+      - "tests/hermes_cli/test_termux_desktop.py"
+      - "tests/scripts/test_termux_footguns.py"
+      - "tests/test_termux_requirements.py"
+      - "ui-tui/**"
+      - "uv.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: termux-regression-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-termux-aarch64:
+    name: Native Termux aarch64 (CLI + TUI + Desktop renderer)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    env:
+      TERMUX_IMAGE: termux/termux-docker@sha256:3aed9c7fbcf9195a9919deaad418da006232864a779fb4f322d68a34887a2e15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Make the checked-out PR addressable to the native installer
+        shell: bash
+        run: git branch -f termux-ci "$GITHUB_SHA"
+
+      - name: Pull pinned native Termux aarch64 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          docker pull "$TERMUX_IMAGE"
+          test "$(docker image inspect --format '{{.Architecture}}' "$TERMUX_IMAGE")" = "arm64"
+
+      - name: Run native installer and UX regression gates
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker run --rm \
+            -v "$PWD:/workspace:ro" \
+            "$TERMUX_IMAGE" \
+            bash /workspace/scripts/run-termux-regression.sh
