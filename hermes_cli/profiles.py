@@ -242,8 +242,10 @@ _DEFAULT_EXPORT_INCLUDE_ROOT = frozenset({
     "config.yaml", "SOUL.md", "MEMORY.md", "USER.md", "todo.json",
     "system_prompt.md", "AGENTS.md", "CLAUDE.md", ".cursorrules",
     # Desktop appearance/interface overlay (written by the desktop app's
-    # profile export; applied by its import — see desktop.json handling).
+    # profile export; applied by its import; see desktop.json handling).
     "desktop.json",
+    # Secret-free dotenv templates document the variables a profile expects.
+    ".env.example", ".env.sample", ".env.template", ".env.dist",
     # User-facing skill, cron, and session artifacts
     "skills", "cron", "scripts", "sessions",
     # Plugin / memory surfaces (per-profile overrides live here)
@@ -1901,10 +1903,363 @@ def get_active_profile_name() -> str:
 # Export / Import
 # ---------------------------------------------------------------------------
 
+# Transient entries excluded from every profile export. SQLite WAL, SHM, and
+# rollback-journal sidecars can disappear between copytree's directory scan and
+# file copy while a live database checkpoints, causing the whole export to fail.
+_EXPORT_SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+_EXPORT_SQLITE_SIDECAR_SUFFIXES = tuple(
+    f"{database_suffix}{sidecar_suffix}"
+    for database_suffix in _EXPORT_SQLITE_SUFFIXES
+    for sidecar_suffix in ("-shm", "-wal", "-journal")
+)
+_EXPORT_TRANSIENT_SUFFIXES = (
+    ".sock",
+    ".tmp",
+)
+
+
+def _is_transient_export_name(name: str) -> bool:
+    """Return True for cache or transient files unsafe to copy live."""
+    lowered = name.lower()
+    return name == "__pycache__" or lowered.endswith(
+        _EXPORT_TRANSIENT_SUFFIXES + _EXPORT_SQLITE_SIDECAR_SUFFIXES
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sensitive-file detection (shared by every export path)
+# ---------------------------------------------------------------------------
+#
+# Profile archives are meant to be shared.  They must never carry API keys,
+# OAuth tokens, credential-pool data, or the timestamped *backups* Hermes
+# writes during normal operation:
+#
+#   hermes_cli/setup.py          → config.yaml.bak.<YYYYmmdd_HHMMSS>
+#   hermes_cli/xai_retirement.py → config.yaml.bak-pre-migrate-xai-<ts>
+#   (and other config rewrites)  → config.yaml.bak-<reason>-<ts>, .env.bak-<...>
+#
+# The historical exclusion lists only caught the *exact* names ``.env`` and
+# ``auth.json``, so every ``config.yaml.bak*`` / ``.env.bak*`` slipped into the
+# archive.  ``_is_sensitive_export_name`` is the single source of truth used by
+# both the default-profile and named-profile export paths, matched at ANY
+# directory depth (backups can live in subdirs too).
+
+# Exact file basenames that always hold credentials. This mirrors the
+# canonical Hermes credential guards in ``hermes_cli.web_server``,
+# ``agent.file_safety``, and ``gateway.platforms.base``. ``config.yaml`` is
+# intentionally not included: the active config is part of a portable profile,
+# while its ``config.yaml.bak*`` copies are excluded below.
+_EXPORT_SENSITIVE_BASENAMES = frozenset({
+    ".env",
+    ".envrc",
+    ".claude.json",
+    ".netrc",
+    ".npmrc",
+    ".pgpass",
+    ".pypirc",
+    "auth.json",
+    "auth.lock",
+    ".anthropic_oauth.json",
+    "google_token.json",
+    "google_oauth_pending.json",
+    "google_oauth.json",
+    "webhook_subscriptions.json",
+    "feishu_comment_pairing.json",
+    "bws_cache.json",
+    "bws_cache.enc.json",
+    "oauth_creds.json",
+    ".git-credentials",
+    # SSH private keys (extensionless) — the per-profile ``home/`` isolates
+    # ssh/gh/git configs and can hold these under ``.ssh/``.
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "credentials",
+})
+
+# Canonical credential-directory trees, expressed relative to a profile root.
+# Root-relative matching avoids deleting unrelated user content such as
+# ``plugins/example/pairing/`` while still covering both legacy ``pairing/``
+# and the newer ``platforms/pairing/`` store. Backup-renamed components are
+# normalized before comparison.
+_EXPORT_SENSITIVE_PROFILE_DIR_PREFIXES = frozenset({
+    ("mcp-tokens",),
+    ("pairing",),
+    ("platforms", "pairing"),
+})
+
+# The ``home/`` directory is a persistent subprocess HOME for profile-backed
+# containers. It can therefore contain the same credential trees Hermes blocks
+# from generic reads and media delivery. Most of ``home/`` remains portable,
+# including ordinary dot-config applications; only credential-bearing prefixes
+# are removed. Nested tuples cover targeted stores beneath ``.config`` without
+# dropping that entire directory.
+_EXPORT_SENSITIVE_PROFILE_HOME_DIR_PREFIXES = frozenset({
+    (".ssh",),
+    (".aws",),
+    (".gnupg",),
+    (".kube",),
+    (".docker",),
+    (".azure",),
+    (".gcloud",),
+    (".config", "gh"),
+    (".config", "gcloud"),
+    (".config", "github-copilot"),
+    ("library", "keychains"),
+})
+
+# dotenv templates are conventionally secret-free, but only these exact names
+# are safe. A credential backup such as ``.env.bak.example`` must not become
+# exportable merely because its final suffix looks like a template.
+_EXPORT_ENV_TEMPLATE_NAMES = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+})
+
+# ``hermes_cli.config._backup_corrupt_config`` writes this exact base family
+# when a malformed config is preserved before a later rewrite. The final
+# ``.bak`` is not adjacent to ``config.yaml``, so ordinary backup-suffix peeling
+# alone cannot recover the sensitive basename. Separator-delimited derivatives
+# of that generated backup remain sensitive too.
+_EXPORT_CORRUPT_CONFIG_BACKUP_RE = re.compile(
+    r"^config\.ya?ml\.corrupt\.\d{8}-\d{6}\.bak(?:[._~-].*)?$",
+    re.IGNORECASE,
+)
+
+# Backup, renamed-copy, and stale atomic-temp suffixes for canonical stores and
+# any other name already classified as sensitive. Numeric and trailing-tilde
+# suffixes cover names such as ``auth.json.20260101`` and ``auth.json~``. The
+# base name is reclassified recursively so ``credentials.json.bak`` and
+# ``oauth_creds.json.tmp.<pid>.<uuid>`` are blocked while ``notes.txt.bak``
+# remains safe.
+_EXPORT_BACKUP_NAME_RE = re.compile(
+    r"^(?P<base>.+?)(?:"
+    r"[._-](?:bak|backup|old|copy|tmp)(?:[._-].*)?"
+    r"|[._-]\d{8}(?:[._-]\d{4,6})?"
+    r"|~"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Path components use a stricter backup pattern than file basenames. A bare
+# backup marker or one followed by a numeric timestamp is treated as a renamed
+# credential tree, while ordinary directories such as ``pairing-old-notes``
+# and ``mcp-tokens_copy_of_docs`` remain portable.
+_EXPORT_DIRECTORY_BACKUP_NAME_RE = re.compile(
+    r"^(?P<base>.+?)(?:"
+    # ``bak`` and ``backup`` are unambiguous backup markers, including
+    # free-form reasons such as ``.bak-pre-migrate`` / ``.backup-before-reset``.
+    r"[._-](?:bak|backup)(?:[._-][\w.-]+)?"
+    # ``old``, ``copy``, and ``tmp`` are common words in ordinary directory
+    # names, so only bare or numeric-run forms are normalized. This preserves
+    # safe lookalikes such as ``pairing-old-notes`` and
+    # ``mcp-tokens_copy_of_docs``.
+    r"|[._-](?:old|copy|tmp)(?:[._-]\d[\w.-]*)?"
+    r"|[._-]\d{8}(?:[._-]\d{4,6})?"
+    r"|~"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Unambiguously private key / keystore extensions. PEM files are content-checked
+# separately because public CA bundles and certificates are also commonly PEM.
+_EXPORT_SENSITIVE_SUFFIXES = (
+    ".key", ".ppk", ".p12", ".pfx", ".keystore", ".jks",
+)
+
+# Credential-/token-looking names. The keyword must be a whole token bounded by
+# start/end or a separator, so ``tokenizer.json`` and ``token_count.md`` are NOT
+# matched while ``client_secret.json``, ``credentials.json``, ``access_token``,
+# and ``api-key.txt`` are. Restricted to credential-container extensions (or no
+# extension) so ordinary docs/skills like ``secret-santa.md`` still export.
+_EXPORT_CREDENTIAL_KEYWORD_RE = re.compile(
+    r"(?:^|[._-])"
+    r"(?:credentials?|secrets?|api[_-]?keys?|access[_-]?tokens?"
+    r"|refresh[_-]?tokens?|client[_-]?secrets?)"
+    r"(?:$|[._-])",
+    re.IGNORECASE,
+)
+_EXPORT_CREDENTIAL_CONTAINER_SUFFIXES = (
+    ".json", ".txt", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".env", ".secret",
+)
+
+
+def _is_sensitive_export_name(name: str) -> bool:
+    """Return True if *name* is a sensitive export path component.
+
+    This covers credential files and their backup or temporary derivatives.
+    Matching is case-insensitive, and callers apply it at every directory depth
+    so nested OAuth stores and backup files are caught too. Credential-directory
+    trees are handled separately with root-relative path rules.
+    """
+    lowered = name.lower()
+
+    if lowered in _EXPORT_ENV_TEMPLATE_NAMES:
+        return False
+
+    if _EXPORT_CORRUPT_CONFIG_BACKUP_RE.fullmatch(lowered):
+        return True
+
+    if lowered in _EXPORT_SENSITIVE_BASENAMES:
+        return True
+
+    # Every non-template dotenv variant is sensitive, including misleading
+    # shapes such as .env.bak.example.
+    if lowered.startswith(".env."):
+        return True
+
+    backup_match = _EXPORT_BACKUP_NAME_RE.fullmatch(lowered)
+    if backup_match:
+        base_name = backup_match.group("base")
+        if base_name in {"config.yaml", "config.yml"}:
+            return True
+        if _is_sensitive_export_name(base_name):
+            return True
+
+    if lowered.endswith(_EXPORT_SENSITIVE_SUFFIXES):
+        return True
+
+    if _EXPORT_CREDENTIAL_KEYWORD_RE.search(lowered):
+        # Only treat as sensitive when it looks like a credential container
+        # (or has no extension, e.g. ``id_rsa`` / ``credentials``).
+        suffix = Path(lowered).suffix
+        if not suffix or lowered.endswith(_EXPORT_CREDENTIAL_CONTAINER_SUFFIXES):
+            return True
+
+    return False
+
+
+def _strip_export_backup_suffixes(name: str) -> str:
+    """Return the underlying lowercase name after known backup suffixes."""
+    underlying_name = name.lower()
+    while backup_match := _EXPORT_BACKUP_NAME_RE.fullmatch(underlying_name):
+        underlying_name = backup_match.group("base")
+    return underlying_name
+
+
+def _strip_export_directory_backup_suffixes(name: str) -> str:
+    """Return a normalized lowercase export path component."""
+    underlying_name = name.lower()
+    while backup_match := _EXPORT_DIRECTORY_BACKUP_NAME_RE.fullmatch(
+        underlying_name
+    ):
+        underlying_name = backup_match.group("base")
+    return underlying_name
+
+
+def _normalized_export_relative_parts(
+    directory: str,
+    name: str,
+    profile_root: Optional[Path],
+) -> tuple[str, ...]:
+    """Return normalized, root-relative parts for an export entry."""
+    if profile_root is None:
+        return ()
+    try:
+        relative = (Path(directory) / name).relative_to(profile_root)
+    except ValueError:
+        return ()
+    return tuple(
+        _strip_export_directory_backup_suffixes(part)
+        for part in relative.parts
+    )
+
+
+def _is_sensitive_profile_credential_tree_entry(
+    directory: str,
+    name: str,
+    profile_root: Optional[Path],
+) -> bool:
+    """Return True for canonical credential-directory trees in a profile."""
+    relative_parts = _normalized_export_relative_parts(
+        directory, name, profile_root
+    )
+    return any(
+        relative_parts[: len(prefix)] == prefix
+        for prefix in _EXPORT_SENSITIVE_PROFILE_DIR_PREFIXES
+    )
+
+
+def _is_sensitive_profile_home_entry(
+    directory: str,
+    name: str,
+    profile_root: Optional[Path],
+) -> bool:
+    """Return True for credential trees inside a profile's ``home/``.
+
+    The check is root-relative so an unrelated directory named ``.ssh`` in a
+    skill or workspace is not removed. Backup-renamed path components are
+    normalized so ``home/.config/gh.bak/`` and ``home/.ssh.20260101/`` cannot
+    bypass the directory policy.
+    """
+    relative_parts = _normalized_export_relative_parts(
+        directory, name, profile_root
+    )
+    if len(relative_parts) < 2 or relative_parts[0] != "home":
+        return False
+
+    home_parts = relative_parts[1:]
+    return any(
+        home_parts[: len(prefix)] == prefix
+        for prefix in _EXPORT_SENSITIVE_PROFILE_HOME_DIR_PREFIXES
+    )
+
+
+def _is_sensitive_export_entry(
+    directory: str,
+    name: str,
+    profile_root: Optional[Path] = None,
+) -> bool:
+    """Return True when a copytree entry must be excluded from an export.
+
+    Most decisions are basename-only. Ambiguous ``.pem`` files and their
+    recognized backup variants are stream-scanned for a private-key header so
+    public certificates and CA bundles remain portable while PEM-encoded
+    private keys stay out of shared archives. Profile-local HOME credential
+    trees are matched relative to ``profile_root`` so ordinary same-named
+    project directories remain portable.
+    """
+    if _is_sensitive_export_name(name):
+        return True
+
+    if _is_sensitive_profile_credential_tree_entry(
+        directory, name, profile_root
+    ):
+        return True
+
+    if _is_sensitive_profile_home_entry(directory, name, profile_root):
+        return True
+
+    underlying_name = _strip_export_backup_suffixes(name)
+    if not underlying_name.endswith(".pem"):
+        return False
+
+    path = Path(directory) / name
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        marker = b"PRIVATE KEY-----"
+        overlap = b""
+        with path.open("rb") as handle:
+            while chunk := handle.read(64 * 1024):
+                data = overlap + chunk.upper()
+                if marker in data:
+                    return True
+                overlap = data[-(len(marker) - 1):]
+    except OSError:
+        # copytree will surface unreadable entries itself; this helper should
+        # not turn an ordinary I/O error into a silent exclusion.
+        return False
+    return False
+
+
 def _default_export_ignore(root_dir: Path):
     """Return an *ignore* callable for :func:`shutil.copytree`.
 
-    Two-tier filtering:
+    Three-tier filtering:
 
     * **Root-level allow-list** — only entries whose name appears in
       ``_DEFAULT_EXPORT_INCLUDE_ROOT`` survive. Everything else (such as
@@ -1912,24 +2267,32 @@ def _default_export_ignore(root_dir: Path):
       HERMES_HOME equals the cwd) is excluded. Blacklisting was tried
       first and proved unable to anticipate every non-Hermes file the
       user may have lying alongside HERMES_HOME (#58394).
-    * **Universal exclusions at any depth** — ``__pycache__``, sockets,
-      temp files; plus npm lockfiles, which may appear at the root.
+    * **Sensitive components at any depth** — credential files, backups, and
+      credential-directory trees identified by
+      :func:`_is_sensitive_export_entry`.
+    * **Universal exclusions at any depth** — ``__pycache__``, sockets, temp
+      files, and transient SQLite sidecars; plus npm lockfiles, which may
+      appear at the root.
 
-    Surviving text files are later force-redacted by
-    :func:`_scrub_export_secrets` before the archive is written.
+    Surviving allow-listed profile artifacts are copied into the staged tree,
+    where text files are force-redacted by :func:`_scrub_export_secrets` before
+    the archive is written.
     """
 
     def _ignore(directory: str, contents: list) -> set:
         ignored: set = set()
         for entry in contents:
             # Universal exclusions (any depth)
-            if entry == "__pycache__" or entry.endswith((".sock", ".tmp")):
+            if _is_transient_export_name(entry):
                 ignored.add(entry)
             # npm lockfiles can appear at root
             elif entry in {"package.json", "package-lock.json"}:
                 ignored.add(entry)
-        # Root-level allow-list: drop everything that isn't a known
-        # Hermes profile artifact.
+            # Credentials, backups, and credential trees (any depth)
+            elif _is_sensitive_export_entry(directory, entry, root_dir):
+                ignored.add(entry)
+        # Root-level allow-list: drop everything that isn't a known Hermes
+        # profile artifact.
         if Path(directory) == root_dir:
             ignored.update(
                 entry for entry in contents if entry not in _DEFAULT_EXPORT_INCLUDE_ROOT
@@ -1977,9 +2340,94 @@ def _should_redact_export_file(path: Path) -> bool:
     name = path.name
     if name in _EXPORT_REDACT_NAMES:
         return True
-    if name.lower().endswith(".env.example"):
+    if name.lower() in _EXPORT_ENV_TEMPLATE_NAMES:
         return True
     return path.suffix.lower() in _EXPORT_REDACT_SUFFIXES
+
+
+def _safe_copy_export_sqlite_database(source: Path, destination: Path) -> None:
+    """Create a URI-safe, transactionally consistent SQLite snapshot."""
+    import sqlite3
+
+    source_connection = None
+    destination_connection = None
+    snapshot_error = None
+    try:
+        source_uri = f"{source.resolve().as_uri()}?mode=ro"
+        source_connection = sqlite3.connect(source_uri, uri=True)
+        destination_connection = sqlite3.connect(destination)
+        source_connection.backup(destination_connection)
+    except Exception as exc:
+        snapshot_error = exc
+    finally:
+        for connection in (destination_connection, source_connection):
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+
+    if snapshot_error is not None:
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Could not create a consistent SQLite export snapshot: {source.name}"
+        ) from snapshot_error
+
+
+def _snapshot_export_sqlite_databases(source_root: Path, staged_root: Path) -> None:
+    """Replace staged SQLite files with consistent live snapshots.
+
+    Export ignores transient WAL/SHM/journal sidecars because they can vanish
+    during ``copytree``. Copying only the main database file is not sufficient,
+    though: committed rows may still live exclusively in an active WAL. For
+    every staged ``*.db``, ``*.sqlite``, or ``*.sqlite3`` file with a SQLite
+    header, use SQLite's backup API and fail closed if a consistent snapshot
+    cannot be made. Files that merely use one of those suffixes without being
+    SQLite are untouched.
+    """
+    import stat
+    import tempfile
+
+    sqlite_header = b"SQLite format 3\x00"
+    for staged_db in staged_root.rglob("*"):
+        if (
+            staged_db.suffix.lower() not in _EXPORT_SQLITE_SUFFIXES
+            or staged_db.is_symlink()
+            or not staged_db.is_file()
+        ):
+            continue
+        try:
+            with staged_db.open("rb") as handle:
+                if handle.read(len(sqlite_header)) != sqlite_header:
+                    continue
+            relative = staged_db.relative_to(staged_root)
+            source_db = source_root / relative
+            if source_db.is_symlink() or not source_db.is_file():
+                raise RuntimeError(
+                    f"SQLite source changed during profile export: {relative}"
+                )
+            original_mode = stat.S_IMODE(staged_db.stat().st_mode)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Could not inspect SQLite database during profile export: {staged_db}"
+            ) from exc
+
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{staged_db.name}.",
+            suffix=".snapshot",
+            dir=staged_db.parent,
+            delete=False,
+        ) as handle:
+            snapshot = Path(handle.name)
+        try:
+            _safe_copy_export_sqlite_database(source_db, snapshot)
+            snapshot.chmod(original_mode)
+            snapshot.replace(staged_db)
+        finally:
+            snapshot.unlink(missing_ok=True)
 
 
 def _scrub_export_secrets(staged: Path) -> None:
@@ -2056,7 +2504,34 @@ def export_profile(name: str, output_path: str, extra_files: Optional[Dict[str, 
         for rel, content in (extra_files or {}).items():
             parts = _normalize_profile_archive_parts(rel)
             target = staged.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
+
+            if (
+                any(_is_transient_export_name(part) for part in parts)
+                or any(_is_sensitive_export_name(part) for part in parts)
+                or _is_sensitive_profile_credential_tree_entry(
+                    str(target.parent), target.name, staged
+                )
+                or _is_sensitive_profile_home_entry(
+                    str(target.parent), target.name, staged
+                )
+            ):
+                raise ValueError(f"Refusing sensitive profile export extra: {rel}")
+
+            underlying_name = _strip_export_backup_suffixes(target.name)
+            if (
+                underlying_name.endswith(".pem")
+                and "PRIVATE KEY-----" in content.upper()
+            ):
+                raise ValueError(f"Refusing private-key profile export extra: {rel}")
+
+            parent = staged
+            for part in parts[:-1]:
+                parent = parent / part
+                if parent.is_symlink():
+                    raise ValueError(f"Refusing symlinked profile export extra: {rel}")
+                parent.mkdir(exist_ok=True)
+            if target.is_symlink():
+                raise ValueError(f"Refusing symlinked profile export extra: {rel}")
             target.write_text(content, encoding="utf-8")
 
     if canon == "default":
@@ -2071,21 +2546,35 @@ def export_profile(name: str, output_path: str, extra_files: Optional[Dict[str, 
                 symlinks=True,
                 ignore=_default_export_ignore(profile_dir),
             )
+            _snapshot_export_sqlite_databases(profile_dir, staged)
             _stage_extras(staged)
             _scrub_export_secrets(staged)
             result = _make_profile_archive(base, tmpdir, "default")
             return Path(result)
 
-    # Named profiles — stage a filtered copy to exclude credentials
+    # Named profiles — stage a filtered copy that drops credentials,
+    # secrets, and credential backups (config.yaml.bak*, .env.bak*, …).
+    # Uses the same _is_sensitive_export_name() rules as the default path so
+    # the two export modes can't drift apart.
     with tempfile.TemporaryDirectory() as tmpdir:
         staged = Path(tmpdir) / canon
-        _CREDENTIAL_FILES = {"auth.json", ".env"}
+
+        def _named_ignore(directory: str, contents: list) -> set:
+            ignored: set = set()
+            for entry in contents:
+                if _is_transient_export_name(entry):
+                    ignored.add(entry)
+                elif _is_sensitive_export_entry(directory, entry, profile_dir):
+                    ignored.add(entry)
+            return ignored
+
         shutil.copytree(
             profile_dir,
             staged,
             symlinks=True,
-            ignore=lambda d, contents: _CREDENTIAL_FILES & set(contents),
+            ignore=_named_ignore,
         )
+        _snapshot_export_sqlite_databases(profile_dir, staged)
         _stage_extras(staged)
         _scrub_export_secrets(staged)
         result = _make_profile_archive(base, tmpdir, canon)
