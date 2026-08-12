@@ -92,6 +92,7 @@ import { describeDevCdpDecision, resolveDevCdpPort } from './dev-cdp'
 import { installEmbedReferer } from './embed-referer'
 import { createEventDeduper } from './event-dedupe'
 import { findGitBash as _findGitBash } from './find-git-bash'
+import { selectGitBinary as _selectGitBinary } from './select-git-binary'
 import { installFoundInPageForwarder, performFind, stopFind } from './find-in-page'
 import { createFirstRunSetupGate } from './first-run-setup-gate'
 import { readDirForIpc } from './fs-read-dir'
@@ -2290,36 +2291,15 @@ function resolveGitBinary() {
     return _gitBinaryCache
   }
 
-  if (!IS_WINDOWS) {
-    _gitBinaryCache = findOnPath('git') || 'git'
-
-    return _gitBinaryCache
-  }
-
-  const localAppData = process.env.LOCALAPPDATA || ''
-  const candidates = []
-
-  if (localAppData) {
-    candidates.push(path.join(localAppData, 'hermes', 'git', 'cmd', 'git.exe'))
-    candidates.push(path.join(localAppData, 'hermes', 'git', 'bin', 'git.exe'))
-  }
-
-  candidates.push(path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Git', 'cmd', 'git.exe'))
-  candidates.push(path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Git', 'cmd', 'git.exe'))
-
-  if (localAppData) {
-    candidates.push(path.join(localAppData, 'Programs', 'Git', 'cmd', 'git.exe'))
-  }
-
-  // Prefer a candidate that actually runs. Fall back to the first one that
-  // merely exists so behaviour is unchanged when the probe cannot run (locked
-  // down execution policy, AV interposing on spawn) rather than skipping a
-  // git that would have worked.
-  _gitBinaryCache =
-    candidates.find(c => fileExists(c) && gitBinaryRuns(c)) ||
-    candidates.find(fileExists) ||
-    findOnPath('git') ||
-    'git'
+  // Candidate selection lives in ./select-git-binary so it is unit-testable
+  // without booting Electron — see select-git-binary.test.ts.
+  _gitBinaryCache = _selectGitBinary({
+    isWindows: IS_WINDOWS,
+    env: process.env,
+    fileExists,
+    binaryRuns: gitBinaryRuns,
+    findOnPath
+  })
 
   return _gitBinaryCache
 }
