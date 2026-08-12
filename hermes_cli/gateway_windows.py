@@ -1190,6 +1190,32 @@ def _report_gateway_start(via: str) -> None:
         print(f"    type {Path(get_hermes_home())}\\logs\\gateway-stdio.log")
 
 
+def _spawn_via_scheduled_task(timeout_s: float = 6.0) -> bool:
+    """Trigger the gateway's own Scheduled Task and confirm a process comes up.
+
+    ``subprocess.Popen`` with ``CREATE_BREAKAWAY_FROM_JOB`` cannot reliably
+    escape a restrictive parent job object: ``CreateProcess`` accepts the flag
+    silently even when the job denies breakaway, so the child lands inside the
+    job and is hard-killed when the updater exits (issue #84185). The Task
+    Scheduler runs the task outside any job holding the calling updater, so
+    ``schtasks /Run`` is the only spawn path guaranteed to survive the
+    parent-job teardown.
+
+    Returns ``True`` when ``find_gateway_pids()`` saw a live gateway within
+    ``timeout_s`` of the trigger, ``False`` when the task is not registered,
+    the trigger failed, or no process appeared in time. Best-effort and
+    Windows-only; safe to call from any post-update spawn point.
+    """
+    _assert_windows()
+    if not is_task_registered():
+        return False
+    code, _, _ = _exec_schtasks(["/Run", "/TN", get_task_name()])
+    if code != 0:
+        return False
+    return bool(_wait_for_gateway_ready(timeout_s=timeout_s))
+
+
+
 def _print_next_steps() -> None:
     from hermes_cli.config import get_hermes_home
 
