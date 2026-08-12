@@ -849,7 +849,12 @@ class HindsightMemoryProvider(MemoryProvider):
         from hermes_cli.config import save_config
         from hermes_cli.secret_prompt import masked_secret_prompt
 
-        from hermes_cli.memory_setup import _CANCELLED, _curses_select, _print_cancelled_setup
+        from hermes_cli.memory_setup import (
+            _CANCELLED,
+            _curses_select,
+            _hindsight_local_embedded_deps,
+            _print_cancelled_setup,
+        )
 
         print("\n  Configuring Hindsight memory:\n")
 
@@ -878,9 +883,12 @@ class HindsightMemoryProvider(MemoryProvider):
 
         # Step 2: Install/upgrade deps for selected mode
         cloud_dep = f"hindsight-client>={_MIN_CLIENT_VERSION}"
-        local_dep = "hindsight-all"
+        # Single source of truth shared with the refresh/heal path
+        # (``_provider_pip_dependencies``): selects the slim stack on Intel
+        # macOS and the full bundle elsewhere (#81421, #81530).
+        local_dep = _hindsight_local_embedded_deps()
         if mode == "local_embedded":
-            deps_to_install = [local_dep]
+            deps_to_install = local_dep
         elif mode == "local_external":
             deps_to_install = [cloud_dep]
         else:
