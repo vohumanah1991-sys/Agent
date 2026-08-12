@@ -38,6 +38,11 @@ import { createBackendConnectionState } from './backend-connection-state'
 import { buildDesktopBackendEnv, hermesManagedNodePathEntries, normalizeHermesHomeRoot } from './backend-env'
 import { isReauthRequiredError, waitForHermesReady } from './backend-health'
 import {
+  assertBackendPoolEntryCurrent,
+  cleanupFailedBackendPoolEntry,
+  deleteBackendPoolEntryIfCurrent
+} from './backend-pool-state'
+import {
   canImportHermesCli,
   execProbeSync,
   PROBE_TIMEOUT_MS,
@@ -7922,7 +7927,7 @@ async function ensureBackend(profile) {
   }
 
   entry.connectionPromise = spawnPoolBackend(key, entry).catch(error => {
-    backendPool.delete(key)
+    cleanupFailedBackendPoolEntry(backendPool, key, entry, stopBackendChild)
     throw error
   })
   backendPool.set(key, entry)
@@ -8016,6 +8021,7 @@ async function spawnPoolBackend(profile, entry) {
 
   if (remote) {
     await waitForHermes(remote.baseUrl, remote.token, undefined, remote.authMode)
+    assertBackendPoolEntryCurrent(backendPool, profile, entry)
 
     // Recorded on the entry so revalidation can probe this descriptor without
     // awaiting connectionPromise, which may still be pending for a sibling.
@@ -8056,6 +8062,7 @@ async function spawnPoolBackend(profile, entry) {
   // --port 0: the OS assigns an ephemeral port; the child announces it on stdout.
   const backendArgs = ['--profile', profile, 'serve', '--host', '127.0.0.1', '--port', '0']
   const backend = await ensureRuntime(resolveHermesBackend(backendArgs))
+  assertBackendPoolEntryCurrent(backendPool, profile, entry)
   // Route old runtimes (no `serve`) through the legacy `dashboard --no-open`.
   backend.args = getBackendArgsForRuntime(backend)
   const hermesCwd = resolveHermesCwd()
@@ -8109,12 +8116,12 @@ async function spawnPoolBackend(profile, entry) {
 
   child.once('error', error => {
     rememberLog(`Hermes backend for profile "${profile}" failed to start: ${error.message}`)
-    backendPool.delete(profile)
+    deleteBackendPoolEntryIfCurrent(backendPool, profile, entry)
     rejectStart?.(error)
   })
   child.once('exit', (code, signal) => {
     rememberLog(`Hermes backend for profile "${profile}" exited (${signal || code})`)
-    backendPool.delete(profile)
+    deleteBackendPoolEntryIfCurrent(backendPool, profile, entry)
 
     if (!ready) {
       rejectStart?.(
@@ -8168,15 +8175,16 @@ async function spawnPoolBackend(profile, entry) {
   }
 }
 
-function stopPoolBackend(profile) {
-  const entry = backendPool.get(profile)
+function stopPoolBackend(profile, expectedEntry = backendPool.get(profile)) {
+  const entry = expectedEntry
 
-  if (!entry) {
-    return
+  if (!entry || !deleteBackendPoolEntryIfCurrent(backendPool, profile, entry)) {
+    return false
   }
 
-  backendPool.delete(profile)
   stopBackendChild(entry.process)
+
+  return true
 }
 
 async function teardownPoolBackendAndWait(profile) {
@@ -9867,7 +9875,7 @@ function revalidatePool() {
     entries: backendPool.entries(),
     log: rememberLog,
     probe: fetchPublicJson,
-    stopBackend: stopPoolBackend,
+    stopBackend: (profile, entry) => stopPoolBackend(profile, entry),
     tracker: remoteLiveness
   })
 }
