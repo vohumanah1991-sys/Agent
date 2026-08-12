@@ -61,6 +61,8 @@ declare global {
         control: (payload: PetOverlayControl) => void
         onState: (callback: (payload: PetOverlayStatePayload) => void) => () => void
         onControl: (callback: (payload: PetOverlayControl) => void) => () => void
+        reportTrayState: (state: { available: boolean; poppedOut: boolean }) => void
+        onTrayCommand: (callback: (command: 'pop-out' | 'pop-in') => void) => () => void
       }
       // HUD mode: the chrome-free floating chat. A FULL app renderer with its
       // own gateway (like an instance window), sized and skinned as a floating
@@ -181,6 +183,36 @@ declare global {
       setNativeTheme?: (mode: 'dark' | 'light' | 'system') => void
       setTranslucency?: (payload: { intensity: number }) => void
       setKeepAwake?: (on: boolean) => void
+    getTrayPreferences?: () => Promise<{
+      preferences: {
+        enabled: boolean
+        closeToTray: boolean
+        startInTray: boolean
+        popOutPetOnStartup: boolean
+        launchAtLogin: boolean
+      }
+      trayAvailable: boolean
+      platform: string
+      launchAtLoginSupported: boolean
+    }>
+    setTrayPreferences?: (next: Partial<{
+      enabled: boolean
+      closeToTray: boolean
+      startInTray: boolean
+      popOutPetOnStartup: boolean
+      launchAtLogin: boolean
+    }>) => Promise<{
+      preferences: {
+        enabled: boolean
+        closeToTray: boolean
+        startInTray: boolean
+        popOutPetOnStartup: boolean
+        launchAtLogin: boolean
+      }
+      trayAvailable: boolean
+      platform: string
+      launchAtLoginSupported: boolean
+    }>
       setPreviewShortcutActive?: (active: boolean) => void
       openExternal: (url: string) => Promise<void>
       openPreviewInBrowser?: (url: string) => Promise<void>
