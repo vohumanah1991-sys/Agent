@@ -25,6 +25,18 @@ from agent.i18n import t
 logger = logging.getLogger("gateway.run")
 
 
+def _board_automation_enabled(board_meta: dict) -> bool:
+    """Whether gateway kanban automation may act on a board.
+
+    Boards opt out per-board with ``dispatch_enabled: false`` in
+    ``board.json``. The board remains fully usable from the CLI and
+    dashboard; only the gateway's background watchers (dispatch,
+    auto-decompose, notifier, stuck-warn, escalation) skip it. Absent
+    key == enabled, so every pre-existing board.json stays enabled.
+    """
+    return bool(board_meta.get("dispatch_enabled", True))
+
+
 def _resolve_auto_decompose_settings(
     load_config: Callable[[], Any],
 ) -> "tuple[bool, int]":
@@ -262,6 +274,12 @@ class GatewayKanbanWatchersMixin:
                         boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
                     seen_db_paths: set[str] = set()
                     for board_meta in boards:
+                        if not _board_automation_enabled(board_meta):
+                            logger.debug(
+                                "kanban notifier: board %s has dispatch_enabled=false; skipping",
+                                board_meta.get("slug"),
+                            )
+                            continue
                         slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
                         db_path = board_meta.get("db_path")
                         try:
@@ -983,6 +1001,143 @@ class GatewayKanbanWatchersMixin:
                     path, exc,
                 )
 
+    async def _kanban_board_incident_watcher(self, interval: float = 5.0) -> None:
+        """Deliver deduplicated board incidents to Telegram home/admin.
+
+        Only the dispatcher lock owner sends, so multiplex/profile gateways
+        cannot duplicate alerts. A row is marked sent only after the adapter
+        reports success; acknowledgement is independent and never mutates the
+        affected task.
+        """
+        try:
+            from gateway.config import Platform
+            from hermes_cli import kanban_db as _kb
+            from hermes_cli.kanban_board_incidents import (
+                claim_delivery,
+                format_incident_message,
+                list_pending_delivery,
+                mark_delivered,
+                release_delivery_claim,
+            )
+        except Exception:
+            logger.warning("kanban board escalation: dependencies unavailable; disabled")
+            return
+
+        await asyncio.sleep(7)
+        while getattr(self, "_running", False):
+            try:
+                if not self._owns_kanban_dispatcher_lock():
+                    await asyncio.sleep(interval)
+                    continue
+                config = getattr(self, "config")
+                home = config.get_home_channel(Platform.TELEGRAM)
+                adapter = getattr(self, "_authorization_adapter")(
+                    Platform.TELEGRAM, None
+                )
+                if home is None or adapter is None:
+                    logger.error(
+                        "kanban board escalation: Telegram admin/home destination unavailable"
+                    )
+                    await asyncio.sleep(interval)
+                    continue
+
+                def _collect_pending():
+                    pending = []
+                    try:
+                        boards = _kb.list_boards(include_archived=False)
+                    except Exception:
+                        boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+                    seen = set()
+                    for meta in boards:
+                        if not _board_automation_enabled(meta):
+                            continue
+                        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+                        try:
+                            db_path = str(_kb.kanban_db_path(slug).resolve())
+                        except Exception:
+                            db_path = slug
+                        if db_path in seen:
+                            continue
+                        seen.add(db_path)
+                        conn = _kb.connect(board=slug)
+                        try:
+                            pending.extend(
+                                (slug, incident)
+                                for incident in list_pending_delivery(conn)
+                            )
+                        finally:
+                            conn.close()
+                    return pending
+
+                for board_slug, incident in await asyncio.to_thread(_collect_pending):
+                    def _claim():
+                        conn = _kb.connect(board=board_slug)
+                        try:
+                            return claim_delivery(conn, incident.incident_id)
+                        finally:
+                            conn.close()
+
+                    if not await asyncio.to_thread(_claim):
+                        continue
+                    metadata = {}
+                    if getattr(home, "thread_id", None):
+                        metadata["thread_id"] = home.thread_id
+                    try:
+                        result = await adapter.send(
+                            home.chat_id,
+                            format_incident_message(board_slug, incident),
+                            metadata=metadata,
+                        )
+                    except Exception:
+                        def _release():
+                            conn = _kb.connect(board=board_slug)
+                            try:
+                                return release_delivery_claim(
+                                    conn, incident.incident_id
+                                )
+                            finally:
+                                conn.close()
+                        await asyncio.to_thread(_release)
+                        raise
+                    if getattr(result, "success", True) is False:
+                        def _release_failed_result():
+                            conn = _kb.connect(board=board_slug)
+                            try:
+                                return release_delivery_claim(
+                                    conn, incident.incident_id
+                                )
+                            finally:
+                                conn.close()
+                        await asyncio.to_thread(_release_failed_result)
+                        raise RuntimeError(
+                            "Telegram board incident delivery failed: "
+                            f"{getattr(result, 'error', None) or 'unknown error'}"
+                        )
+
+                    def _mark():
+                        conn = _kb.connect(board=board_slug)
+                        try:
+                            return mark_delivered(conn, incident.incident_id)
+                        finally:
+                            conn.close()
+
+                    if not await asyncio.to_thread(_mark):
+                        logger.warning(
+                            "kanban board escalation [%s]: incident %s changed "
+                            "state before delivery commit",
+                            board_slug,
+                            incident.incident_id,
+                        )
+                        continue
+                    logger.info(
+                        "kanban board escalation [%s]: delivered incident %s",
+                        board_slug,
+                        incident.incident_id,
+                    )
+            except Exception:
+                logger.exception("kanban board escalation: delivery tick failed")
+            await asyncio.sleep(interval)
+
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.
 
@@ -1220,14 +1375,22 @@ class GatewayKanbanWatchersMixin:
                 or "database disk image is malformed" in msg
             )
 
-        def _tick_once_for_board(slug: str) -> "Optional[object]":
-            """Run one dispatch_once for a specific board.
+        def _tick_once_for_board(
+            slug: str,
+            adaptive_supervisor_config: "Optional[Any]" = None,
+        ) -> "Optional[object]":
+            """Create recovery control-plane work, then dispatch one board.
 
-            Runs in a worker thread via `asyncio.to_thread`. `board=slug`
-            is passed through `dispatch_once` so `resolve_workspace` and
-            `_default_spawn` see the right paths. The per-board DB is
-            opened explicitly so concurrent boards never share a
-            connection handle or accidentally claim across each other.
+            Runs in a worker thread via `asyncio.to_thread`. ``board=slug``
+            is passed through ``dispatch_once`` so ``resolve_workspace`` and
+            ``_default_spawn`` see the right paths. The per-board DB is opened
+            explicitly so concurrent boards never share a connection handle or
+            accidentally claim across each other.
+
+            Adaptive supervision is intentionally before dispatch: an eligible
+            blocked event can mint one idempotent supervisor card and that card
+            can be claimed in the same tick. Configuration is re-read by the
+            caller every tick, so disabling the feature is an immediate stop.
             """
             conn = None
             fingerprint = _board_db_fingerprint(slug)
@@ -1261,7 +1424,31 @@ class GatewayKanbanWatchersMixin:
                 # re-ran the migration on a second connection, racing
                 # the first. See the matching comment in
                 # `_kanban_notifier_watcher` and issue #21378.
-                return _kb.dispatch_once(
+                if adaptive_supervisor_config is not None:
+                    try:
+                        from hermes_cli.kanban_supervisor import create_recovery_cards
+
+                        recovery_ids = create_recovery_cards(
+                            conn,
+                            board=slug,
+                            config=adaptive_supervisor_config,
+                        )
+                        if recovery_ids:
+                            logger.info(
+                                "kanban adaptive supervisor [%s]: created recovery cards=%s",
+                                slug,
+                                recovery_ids,
+                            )
+                    except Exception:
+                        # Recovery automation is additive and fail-closed. A
+                        # malformed config or supervisor bug must never stop the
+                        # ordinary durable dispatcher.
+                        logger.exception(
+                            "kanban adaptive supervisor [%s]: tick failed; "
+                            "continuing ordinary dispatch",
+                            slug,
+                        )
+                dispatch_result = _kb.dispatch_once(
                     conn,
                     board=slug,
                     max_spawn=max_spawn,
@@ -1272,6 +1459,23 @@ class GatewayKanbanWatchersMixin:
                     max_in_progress_per_profile=max_in_progress_per_profile,
                     reconcile_orphans=reconcile_orphans,
                 )
+                try:
+                    from hermes_cli.kanban_board_incidents import scan_board_incidents
+
+                    scan_board_incidents(
+                        conn,
+                        board=slug,
+                        adaptive_config=adaptive_supervisor_config,
+                        failure_limit=failure_limit,
+                    )
+                except Exception:
+                    # Escalation is additive and fail-closed: never interrupt
+                    # the dispatcher or bypass a gate because alerting failed.
+                    logger.exception(
+                        "kanban board escalation [%s]: scan failed",
+                        slug,
+                    )
+                return dispatch_result
             except sqlite3.DatabaseError as exc:
                 if _is_corrupt_board_db_error(exc):
                     disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())
@@ -1310,20 +1514,43 @@ class GatewayKanbanWatchersMixin:
                         pass
 
         def _tick_once() -> "list[tuple[str, Optional[object]]]":
-            """Run one dispatch_once per board. Returns (slug, result) pairs.
+            """Run one supervision/dispatch tick per discovered board.
 
-            Enumerating boards on every tick keeps the dispatcher honest
-            when users create a new board mid-run: no restart required,
-            the next tick picks it up automatically.
+            Enumerating boards on every tick keeps the dispatcher honest when
+            users create a new board mid-run: no restart required, the next tick
+            picks it up automatically. Adaptive-supervisor config is also read
+            fresh each tick; absent/malformed config disables recovery-card
+            creation without affecting ordinary dispatch.
             """
+            adaptive_supervisor_config = None
+            try:
+                from hermes_cli.kanban_supervisor import (
+                    resolve_adaptive_supervisor_config,
+                )
+
+                adaptive_supervisor_config = resolve_adaptive_supervisor_config(
+                    _load_config()
+                )
+            except Exception:
+                logger.exception(
+                    "kanban adaptive supervisor: config resolution failed; disabled "
+                    "for this tick"
+                )
             try:
                 boards = _kb.list_boards(include_archived=False)
             except Exception:
                 boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
             out: list[tuple[str, "Optional[object]"]] = []
             for b in boards:
+                if not _board_automation_enabled(b):
+                    continue
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
-                out.append((slug, _tick_once_for_board(slug)))
+                out.append(
+                    (
+                        slug,
+                        _tick_once_for_board(slug, adaptive_supervisor_config),
+                    )
+                )
             return out
 
         def _ready_nonempty() -> bool:
@@ -1350,6 +1577,8 @@ class GatewayKanbanWatchersMixin:
             except Exception:
                 boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
             for b in boards:
+                if not _board_automation_enabled(b):
+                    continue
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
                 conn = None
                 try:
@@ -1406,6 +1635,8 @@ class GatewayKanbanWatchersMixin:
             attempted = 0
             successes = 0
             for b in boards:
+                if not _board_automation_enabled(b):
+                    continue
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
                 if attempted >= auto_decompose_per_tick:
                     break

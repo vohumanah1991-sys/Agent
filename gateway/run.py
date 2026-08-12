@@ -1167,6 +1167,35 @@ def build_resume_recovery_note(
     )
 
 
+def _interactive_resume_waits_for_user(adapter: Any, config: Optional[dict] = None) -> bool:
+    """Return whether an interrupted interactive session should stop for input.
+
+    Interactive adapters historically acknowledged the restore and asked the
+    user what to do next.  Operators with many concurrent messaging threads can
+    opt into true continuation with
+    ``agent.gateway_auto_continue_interactive: true``.  The default remains the
+    conservative acknowledgement behavior for existing installations.
+
+    ``config`` is injectable so the policy is unit-testable without touching a
+    user's profile.  Runtime calls load the active gateway config directly;
+    this setting is only consulted during restart recovery.
+    """
+    if config is None:
+        config = _load_gateway_runtime_config()
+    raw = cfg_get(
+        config,
+        "agent",
+        "gateway_auto_continue_interactive",
+        default=False,
+    )
+    enabled = raw is True or (
+        isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
+    ) or (
+        isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw != 0
+    )
+    return bool(getattr(adapter, "interactive_resume", True)) and not enabled
+
+
 # Assistant-message fields that must survive transcript replay so multi-turn
 # reasoning context, prefix-cache hits, and provider-specific echo
 # requirements all behave the same on the gateway as they do in the CLI.
@@ -5515,8 +5544,8 @@ class TurnRunner:
             # present to answer and an acknowledgement would silently
             # abandon the task (#57056).
             _resume_adapter = self._runner._adapter_for_source(ctx.source)
-            _interactive_resume = bool(
-                getattr(_resume_adapter, "interactive_resume", True)
+            _interactive_resume = _interactive_resume_waits_for_user(
+                _resume_adapter
             )
             ctx.message = build_resume_recovery_note(
                 _reason, ctx.message, interactive=_interactive_resume,
@@ -5564,9 +5593,7 @@ class TurnRunner:
             ctx.message = build_resume_recovery_note(
                 _sn_reason,
                 "",
-                interactive=bool(
-                    getattr(_sn_adapter, "interactive_resume", True)
-                ),
+                interactive=_interactive_resume_waits_for_user(_sn_adapter),
             )
 
         _approval_session_key = ctx.session_key or ""
@@ -10172,16 +10199,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             pass
 
-    async def _launch_detached_restart_command(self) -> None:
+    async def _launch_detached_restart_command(self) -> bool:
         import shutil
         import subprocess
 
         hermes_cmd = _resolve_hermes_bin()
         if not hermes_cmd:
             logger.error("Could not locate hermes binary for detached /restart")
-            return
+            return False
         if self._detached_restart_helper_started:
-            return
+            return True
         self._detached_restart_helper_started = True
 
         current_pid = os.getpid()
@@ -10325,7 +10352,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         error_field,
                         error_code,
                     )
-            return
+                    self._detached_restart_helper_started = False
+                    return False
+            return True
 
         cmd = " ".join(shlex.quote(part) for part in hermes_cmd)
         shell_cmd = (
@@ -10358,6 +10387,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 env=watcher_env,
                 start_new_session=True,
             )
+        return True
 
     def _launch_systemd_restart_shortcut(self) -> None:
         """Best-effort helper to bypass systemd's automatic restart delay.
@@ -10529,6 +10559,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def request_restart(self, *, detached: bool = False, via_service: bool = False) -> bool:
         if self._restart_task_started:
             return False
+        try:
+            from gateway.lifecycle_provenance import begin_inband_restart
+
+            (
+                self._restart_authorization_id,
+                self._restart_lifecycle_lock,
+            ) = begin_inband_restart(
+                actor="gateway:SIGUSR1" if via_service else "gateway:/restart",
+                reason="authorized in-band gateway restart",
+            )
+        except Exception as exc:
+            logger.error(
+                "Refusing gateway restart because durable lifecycle provenance "
+                "could not be established: %s",
+                exc,
+            )
+            return False
         self._restart_requested = True
         self._restart_detached = detached
         self._restart_via_service = via_service
@@ -10539,18 +10586,44 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._draining = True
 
         async def _run_restart() -> None:
-            await self._await_active_work_before_restart()
-            # Launch the detached helper only AFTER the after-turn wait.
-            # Its deadline is drain_timeout+5 and covers stop() teardown —
-            # launching earlier would fire `hermes gateway restart` while
-            # the requesting turn was still running.
-            if detached:
-                try:
-                    await self._launch_detached_restart_command()
-                except Exception as e:
-                    logger.error("Failed to launch detached gateway restart helper: %s", e)
-            await asyncio.sleep(0.05)
-            await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+            try:
+                await self._await_active_work_before_restart()
+                # Launch the detached helper only AFTER the after-turn wait.
+                # Its deadline is drain_timeout+5 and covers stop() teardown —
+                # launching earlier would fire `hermes gateway restart` while
+                # the requesting turn was still running.
+                if detached:
+                    # Hand the authoritative lock to the detached lifecycle
+                    # helper only after the gateway drain is complete. Holding
+                    # it while launching `hermes gateway restart` would make the
+                    # helper correctly fail closed on its own lock acquisition.
+                    lifecycle_lock = getattr(self, "_restart_lifecycle_lock", None)
+                    self._restart_lifecycle_lock = None
+                    if lifecycle_lock is not None:
+                        lifecycle_lock.release()
+                    try:
+                        helper_started = await self._launch_detached_restart_command()
+                    except Exception as e:
+                        helper_started = False
+                        self._detached_restart_helper_started = False
+                        logger.error("Failed to launch detached gateway restart helper: %s", e)
+                    if not helper_started:
+                        # The gateway is still healthy. Abort the restart and
+                        # reopen intake rather than stopping without any process
+                        # capable of bringing the service back.
+                        self._restart_requested = False
+                        self._restart_detached = False
+                        self._restart_via_service = False
+                        self._restart_task_started = False
+                        self._draining = False
+                        return
+                await asyncio.sleep(0.05)
+                await self.stop(restart=True, detached_restart=detached, service_restart=via_service)
+            finally:
+                lifecycle_lock = getattr(self, "_restart_lifecycle_lock", None)
+                self._restart_lifecycle_lock = None
+                if lifecycle_lock is not None:
+                    lifecycle_lock.release()
 
         # _run_restart is a short-lived self-terminating task (calls stop()
         # then returns).  Don't add it to _background_tasks — _stop_impl
@@ -11909,6 +11982,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # subscriptions owned by the profiles whose adapters it hosts, even
         # when another gateway owns the single dispatcher.
         self._spawn_supervised(self._kanban_notifier_watcher, "kanban_notifier_watcher")
+
+        # Board incidents are separate from task subscriptions: the singleton
+        # dispatcher owner delivers only unresolvable conditions to the existing
+        # Telegram admin/home destination, with persisted deduplication.
+        self._spawn_supervised(
+            self._kanban_board_incident_watcher,
+            "kanban_board_incident_watcher",
+        )
 
         # Start background kanban dispatcher — spawns workers for ready
         # tasks. Gated by `kanban.dispatch_in_gateway` (default True).
@@ -18891,7 +18972,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 response = ""
 
-            # Auto voice reply: send TTS audio before the text response
+            # Auto voice reply (voice-last): when streaming already delivered
+            # the text, send the voice note now — it lands after the streamed
+            # reply. Otherwise defer to the base-adapter post-handler via the
+            # ``auto_tts_wanted`` event marker so the voice note is sent AFTER
+            # the text reply, never before it.
             _already_sent = bool(agent_result.get("already_sent"))
             # Skip when streaming TTS already delivered audio for this turn (#60671).
             _stts_adapter = self._adapter_for_source(source)
@@ -18903,7 +18988,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 not _streaming_tts_done
                 and self._should_send_voice_reply(event, response, agent_messages, already_sent=_already_sent)
             ):
-                await self._send_voice_reply(event, response)
+                if _already_sent:
+                    await self._send_voice_reply(event, response)
+                else:
+                    try:
+                        event.metadata["auto_tts_wanted"] = True
+                    except Exception:
+                        logger.debug("failed to mark auto_tts_wanted on event", exc_info=True)
 
             # If streaming already delivered the response, extract and
             # deliver any MEDIA: files before returning None.  Streaming
@@ -20047,7 +20138,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return bool(getattr(self.config, "stt_echo_transcripts", True))
 
     async def _send_voice_reply(self, event: MessageEvent, text: str) -> None:
-        """Generate TTS audio and send as a voice message before the text reply."""
+        """Generate TTS audio and send as a voice message.
+
+        Only called when streaming already delivered the reply text
+        (``already_sent``), so the voice note lands AFTER the text
+        (voice-last). Non-streaming turns are deferred to the base-adapter
+        post-handler via the ``auto_tts_wanted`` event marker, which sends
+        the voice note after the text reply as well.
+        """
         audio_path = None
         actual_paths: List[str] = []
         try:
@@ -27549,16 +27647,37 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                 "Replacing existing gateway instance (PID %d) with --replace.",
                 existing_pid,
             )
+            # Hold the one profile lifecycle owner from receipt issuance until
+            # the replaced process is confirmed gone. This prevents another
+            # lifecycle command from overwriting the takeover authorization in
+            # the marker-to-signal window.
+            from hermes_cli.lifecycle_lock import LifecycleLock
+            takeover_lifecycle_lock = LifecycleLock()
+            if not takeover_lifecycle_lock.acquire():
+                logger.error(
+                    "Cannot replace gateway PID %d: another lifecycle operation owns the lock.",
+                    existing_pid,
+                )
+                return False
             # Record a takeover marker so the target's shutdown handler
             # recognises its SIGTERM as a planned takeover and exits 0
             # (rather than exit 1, which would trigger systemd's
-            # Restart=on-failure and start a flap loop against us).
-            # Best-effort — proceed even if the write fails.
+            # Restart=on-failure and start a flap loop). Receipt persistence is
+            # mandatory: never signal if durable authorization cannot be written.
             try:
                 from gateway.status import write_takeover_marker
-                write_takeover_marker(existing_pid)
+                marker_written = write_takeover_marker(existing_pid)
             except Exception as e:
-                logger.debug("Could not write takeover marker: %s", e)
+                logger.error("Could not authorize gateway takeover: %s", e)
+                takeover_lifecycle_lock.release()
+                return False
+            if not marker_written:
+                logger.error(
+                    "Could not authorize gateway takeover for PID %d; refusing to signal it.",
+                    existing_pid,
+                )
+                takeover_lifecycle_lock.release()
+                return False
             # Snapshot the old gateway's child processes BEFORE signalling it:
             # once it exits, orphans are reparented and can no longer be found
             # by a parent walk. On POSIX, adapter subprocesses that outlive
@@ -27586,6 +27705,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                     clear_takeover_marker()
                 except Exception:
                     pass
+                takeover_lifecycle_lock.release()
                 return False
             # Wait up to 10 seconds for the old process to exit.
             # ``os.kill(pid, 0)`` on Windows is NOT a no-op — use the
@@ -27632,6 +27752,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                         clear_takeover_marker()
                     except Exception:
                         pass
+                    takeover_lifecycle_lock.release()
                     return False
             # Old gateway confirmed dead — reap any orphaned child processes
             # it left behind (POSIX; mirrors Windows taskkill /T tree-kill).
@@ -27675,6 +27796,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                     logger.info("Released %d stale scoped lock(s) from old gateway.", _released)
             except Exception:
                 pass
+            takeover_lifecycle_lock.release()
         else:
             hermes_home = str(get_hermes_home())
             logger.error(
@@ -27769,12 +27891,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
 
         # Planned stop check: service managers and `hermes gateway stop`
         # also send SIGTERM, which is indistinguishable from an unexpected
-        # external kill unless the CLI marks it first. SIGINT comes from an
-        # interactive Ctrl+C and is likewise an intentional foreground stop.
+        # external kill unless the CLI marks it first. SIGINT is also a
+        # deliverable external signal (`kill -INT`), so it must prove the same
+        # authorization rather than being assumed to be an interactive Ctrl+C.
         planned_stop = False
-        if received_signal == signal.SIGINT:
-            planned_stop = True
-        elif not planned_takeover:
+        if not planned_takeover:
             try:
                 from gateway.status import consume_planned_stop_marker_for_self
                 planned_stop = consume_planned_stop_marker_for_self()
@@ -27810,6 +27931,32 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             )
         else:
             _signal_initiated_shutdown = True
+            # A SIGTERM without a matching signed lifecycle receipt is an
+            # operator-visible incident. Never infer the sender from launchd as
+            # parent; preserve the exact evidence and classify it as unknown.
+            try:
+                from gateway.lifecycle_provenance import record_unreceipted_signal
+                from gateway.status import get_process_start_time
+
+                incident = record_unreceipted_signal(
+                    signal_name=(
+                        _shutdown_ctx["signal"]
+                        if _shutdown_ctx
+                        else "SIGTERM/SIGINT"
+                    ),
+                    target_pid=os.getpid(),
+                    target_start_token=get_process_start_time(os.getpid()),
+                )
+                logger.error(
+                    "UNRECEIPTED GATEWAY SIGNAL incident=%s signal=%s "
+                    "target_pid=%s sender=unknown; see %s",
+                    incident.get("incident_id"),
+                    incident.get("signal"),
+                    incident.get("target_pid"),
+                    "state/gateway-lifecycle-incidents.jsonl",
+                )
+            except Exception:
+                logger.exception("Failed to persist unreceipted lifecycle signal incident")
             # Mirror onto the runner so _stop_impl can suppress the
             # gateway_state=stopped persist for unexpected signals
             # (container/s6 SIGTERM on restart, OOM, bare kill) — see

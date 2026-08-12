@@ -838,6 +838,13 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_nrm.add_argument("--chat-id", required=True)
     p_nrm.add_argument("--thread-id", default=None)
 
+    p_iack = sub.add_parser(
+        "incident-ack",
+        help="Acknowledge a persisted board incident without changing any task",
+    )
+    p_iack.add_argument("incident_id")
+    p_iack.add_argument("--actor", default=None)
+
     # --- log ---
     p_log = sub.add_parser(
         "log",
@@ -1127,6 +1134,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "notify-subscribe":   _cmd_notify_subscribe,
             "notify-list":        _cmd_notify_list,
             "notify-unsubscribe": _cmd_notify_unsubscribe,
+            "incident-ack":       _cmd_incident_ack,
             "context":  _cmd_context,
             "specify":  _cmd_specify,
             "decompose":  _cmd_decompose,
@@ -1186,6 +1194,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "heartbeat",
     "notify-subscribe",
     "notify-unsubscribe",
+    "incident-ack",
     "specify",
     "decompose",
     "gc",
@@ -2959,6 +2968,23 @@ def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
         print("(no such subscription)", file=sys.stderr)
         return 1
     print(f"Unsubscribed from {args.task_id}")
+    return 0
+
+
+def _cmd_incident_ack(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_board_incidents import acknowledge_incident
+
+    actor = args.actor or _profile_author()
+    with kb.connect_closing() as conn:
+        ok = acknowledge_incident(
+            conn,
+            args.incident_id,
+            actor=actor,
+        )
+    if not ok:
+        print("(incident not open or not found)", file=sys.stderr)
+        return 1
+    print(f"Acknowledged board incident {args.incident_id}")
     return 0
 
 

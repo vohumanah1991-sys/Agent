@@ -691,14 +691,12 @@ class TestTakeoverMarker:
         result = status.consume_takeover_marker_for_self()
 
         assert result is False
-        # Left in place for the correct profile, not griefed away.
-        assert marker_path.exists()
+        # Unsigned markers are not authority and are removed so they cannot
+        # trigger a later process after PID reuse.
+        assert not marker_path.exists()
 
-    def test_consume_accepts_legacy_marker_without_hermes_home(self, tmp_path, monkeypatch):
-        """Back-compat (#29092): markers written by older Hermes versions have no
-        ``replacer_hermes_home`` field; an absent field is treated as same-home so
-        single-profile setups and mixed old/new deployments keep working.
-        """
+    def test_consume_rejects_unsigned_legacy_marker(self, tmp_path, monkeypatch):
+        """Legacy coordination markers are not authenticated authority."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         monkeypatch.setattr(status, "_get_process_start_time", lambda pid: 100)
         marker_path = tmp_path / ".gateway-takeover.json"
@@ -712,7 +710,7 @@ class TestTakeoverMarker:
 
         result = status.consume_takeover_marker_for_self()
 
-        assert result is True
+        assert result is False
         assert not marker_path.exists()
 
 

@@ -25,6 +25,112 @@ from typing import Dict, List, Optional, Set, Any
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Dev Approvals digest button helpers (dga: callbacks) — deterministic, no LLM
+# ---------------------------------------------------------------------------
+_DEV_GATE_BOARDS = ("dev-team", "clickup-bugs-features-fixer")
+_RUNTIME_HELD_MARKERS = (
+    "system-held",
+    "only the direct runtime may complete",
+    "direct runtime must complete",
+)
+
+
+def _parse_dga_callback(data: str):
+    """Parse ``dga:<board>:<task>:<1|0>`` or ``dga:all:1``.
+
+    Returns ``("item", board, task_id, approve)``, ``("all", None, None, True)``,
+    or ``None`` for malformed data.
+    """
+    parts = data.split(":")
+    if len(parts) == 3 and parts[1] == "all":
+        return ("all", None, None, parts[2] == "1")
+    if len(parts) == 4:
+        _, board, task, flag = parts
+        if board in _DEV_GATE_BOARDS and task.startswith("t_") and flag in ("0", "1"):
+            return ("item", board, task, flag == "1")
+    return None
+
+
+def _dev_gate_tasks():
+    """Current blocked needs_input gates on the dev boards (same query as the
+    digest script), excluding runtime-held closures. Returns [(board, id, title)]."""
+    import sqlite3
+
+    boards_dir = _Path.home() / ".hermes" / "kanban" / "boards"
+    out = []
+    for slug in _DEV_GATE_BOARDS:
+        db = boards_dir / slug / "kanban.db"
+        if not db.exists():
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            gates = conn.execute(
+                "SELECT id, title FROM tasks WHERE status='blocked' AND block_kind='needs_input' "
+                "ORDER BY created_at"
+            ).fetchall()
+            for g in gates:
+                reason = ""
+                try:
+                    rows = conn.execute(
+                        "SELECT kind, payload FROM task_events WHERE task_id=? "
+                        "AND kind IN ('blocked','commented') ORDER BY created_at DESC LIMIT 6",
+                        (g["id"],),
+                    ).fetchall()
+                    for row in rows:
+                        payload = row["payload"] or ""
+                        try:
+                            parsed = json.loads(payload)
+                            text = parsed.get("reason") or parsed.get("comment") or ""
+                        except Exception:
+                            text = payload
+                        text = (text or "").strip()
+                        if text and (row["kind"] == "blocked" or not reason):
+                            reason = text
+                            if row["kind"] == "blocked":
+                                break
+                except Exception:
+                    reason = ""
+                if any(m in reason.lower() for m in _RUNTIME_HELD_MARKERS):
+                    continue
+                out.append((slug, g["id"], g["title"]))
+            conn.close()
+        except Exception as exc:
+            logger.warning("Dev Approvals: board %s unreadable: %s", slug, exc)
+    return out
+
+
+def _apply_dga_action(board_slug: str, task_id: str, *, approve: bool, actor: str) -> bool:
+    """Comment + (for approve) unblock one kanban task. Returns True if the
+    action changed board state."""
+    try:
+        from hermes_cli import kanban_db as kb
+
+        db = _Path.home() / ".hermes" / "kanban" / "boards" / board_slug / "kanban.db"
+        if not db.exists():
+            return False
+        conn = kb.connect(db)  # type: ignore[attr-defined]
+        row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row or row["status"] not in ("blocked", "scheduled"):
+            conn.close()
+            return False
+        if approve:
+            kb.add_comment(
+                conn, task_id, actor,
+                f"Approved via Dev Approvals button (action: unblock)",
+            )
+            ok = kb.unblock_task(conn, task_id)
+        else:
+            kb.add_comment(conn, task_id, actor, "Denied via Dev Approvals button — kept blocked.")
+            ok = True
+        conn.close()
+        return ok
+    except Exception as exc:
+        logger.error("Dev Approvals _apply_dga_action(%s/%s) failed: %s", board_slug, task_id, exc)
+        return False
+
+
 def _redact_telegram_error_text(error: object) -> str:
     """Redact secrets from Telegram transport errors before logging or returning them."""
     text = "" if error is None else str(error)
@@ -6759,6 +6865,18 @@ class TelegramAdapter(BasePlatformAdapter):
                     )
             return
 
+        # --- Dev Approvals digest callbacks (dga:<board>:<task>:<1|0> | dga:all:1) ---
+        if data.startswith("dga:"):
+            await self._handle_dev_approval_callback(
+                query,
+                data,
+                query_chat_id=query_chat_id,
+                query_chat_type=query_chat_type,
+                query_thread_id=query_thread_id,
+                query_user_name=query_user_name,
+            )
+            return
+
         # --- Update prompt callbacks ---
         if not data.startswith("update_prompt:"):
             return
@@ -6797,6 +6915,88 @@ class TelegramAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.error("Failed to write update response from callback: %s", exc)
 
+    # --- Dev Approvals digest buttons --------------------------------------
+    async def _handle_dev_approval_callback(
+        self,
+        query,
+        data: str,
+        *,
+        query_chat_id=None,
+        query_chat_type=None,
+        query_thread_id=None,
+        query_user_name=None,
+    ) -> None:
+        """Dev Approvals digest buttons (dga:<board>:<task>:<1|0> | dga:all:1).
+
+        Deterministic, no LLM: approve = comment + unblock the kanban task on
+        the posted board; deny = comment only (task stays blocked). ``all``
+        recomputes the current blocked needs_input gates on the dev boards
+        (same query the digest script uses) and unblocks each.
+
+        Only authorized users may tap. The digest message itself refreshes on
+        the next hourly post, so no message edit is attempted here.
+        """
+        caller_id = str(getattr(query.from_user, "id", ""))
+        if not self._is_callback_user_authorized(
+            caller_id,
+            chat_id=query_chat_id,
+            chat_type=str(query_chat_type) if query_chat_type is not None else None,
+            thread_id=str(query_thread_id) if query_thread_id is not None else None,
+            user_name=query_user_name,
+        ):
+            await query.answer(text="⛔ You are not authorized to approve kanban gates.")
+            return
+
+        user_display = getattr(query.from_user, "first_name", "User") or "User"
+        parsed = _parse_dga_callback(data)
+        if parsed is None:
+            await query.answer(text="Invalid approval data.")
+            return
+        kind, board_slug, task_id, approve = parsed
+        if kind == "item" and (not board_slug or not task_id):
+            await query.answer(text="Invalid approval data.")
+            return
+
+        try:
+            if kind == "all":
+                tasks = _dev_gate_tasks()
+                if not tasks:
+                    await query.answer(text="No gates waiting to approve.")
+                    return
+                done = 0
+                for slug, tid, title in tasks:
+                    if _apply_dga_action(slug, tid, approve=True, actor=user_display):
+                        done += 1
+                await query.answer(text=f"✅ Approved {done}/{len(tasks)} gates — next digest will drop them.")
+                logger.info(
+                    "Dev Approvals button: approve-all by %s -> %d/%d gates unblocked",
+                    user_display, done, len(tasks),
+                )
+                return
+
+            ok = _apply_dga_action(board_slug, task_id, approve=approve, actor=user_display)
+            if approve:
+                if ok:
+                    await query.answer(text="✅ Approved — next digest will drop it.")
+                    logger.info(
+                        "Dev Approvals button: approve %s/%s by %s",
+                        board_slug, task_id, user_display,
+                    )
+                else:
+                    await query.answer(text="Nothing to do — task is not blocked (or already resolved).")
+            else:
+                if ok:
+                    await query.answer(text="❌ Denied — kept blocked.")
+                    logger.info(
+                        "Dev Approvals button: deny %s/%s by %s",
+                        board_slug, task_id, user_display,
+                    )
+                else:
+                    await query.answer(text="Nothing to do — task is not blocked (or already resolved).")
+        except Exception as exc:  # noqa: BLE001 - surface tap failures instead of crashing the loop
+            logger.error("Dev Approvals button failed (%s): %s", data, exc)
+            await query.answer(text="⚠️ Something went wrong — check the topic and retry.")
+
     # Maps `gt:<verb>` -> (script-name, extra-args, success-label, is_state).
     # Scripts live in ~/.hermes/scripts/gmail-triage/. `arg` from the callback
     # data is always passed as the first positional arg.
@@ -6815,6 +7015,7 @@ class TelegramAdapter(BasePlatformAdapter):
         "trust-domain": ("trusted-ops-add.sh", ["domain"], "✓ trusted domain",     True),
         "vip":          ("vip-add.sh",         ["email"],  "✓ marked VIP",         True),
         "vip-domain":   ("vip-add.sh",         ["domain"], "✓ marked VIP domain",  True),
+        "refresh":      ("refresh-all.sh",      [],         "↻ refresh started",     True),
     }
 
     async def _handle_gmail_triage_callback(
@@ -6894,7 +7095,8 @@ class TelegramAdapter(BasePlatformAdapter):
             )
 
         await query.answer(text=label)
-        if not success:
+        if not success or verb == "refresh":
+            # Refresh is repeatable and the overview button must remain intact.
             return
 
         user_display = getattr(query.from_user, "first_name", "User")

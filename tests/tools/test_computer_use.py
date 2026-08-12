@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import sys
+import threading
 from typing import Any, Dict, List, cast
 from unittest.mock import MagicMock, patch
 
@@ -172,6 +173,181 @@ class TestDispatch:
 # ---------------------------------------------------------------------------
 
 class TestSafetyGuards:
+    @pytest.mark.parametrize("action,payload", [
+        ("type", {"text": "python3 validate_cases.py"}),
+        ("key", {"keys": "return"}),
+        ("click", {"coordinate": [100, 100]}),
+        ("set_value", {"value": "unsafe"}),
+    ])
+    def test_terminal_ui_mutations_are_hard_blocked(
+        self, noop_backend, action, payload
+    ):
+        from tools.computer_use.tool import handle_computer_use
+
+        noop_backend._active_pid = 32647
+        with patch("tools.computer_use.tool._terminal_process_name", return_value="Terminal"):
+            parsed = json.loads(handle_computer_use({
+                "action": action,
+                "app": "Terminal",
+                **payload,
+            }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    @pytest.mark.parametrize("action,payload,caller_target", [
+        ("type", {"text": "echo bypass"}, {}),
+        ("key", {"keys": "return"}, {"app": "Google Chrome"}),
+        ("click", {"coordinate": [100, 100]}, {"pid": 999}),
+    ])
+    def test_terminal_ui_mutation_guard_uses_backend_target_not_caller_hints(
+        self, noop_backend, action, payload, caller_target
+    ):
+        from tools.computer_use.tool import handle_computer_use
+
+        noop_backend._active_pid = 32647
+        with patch("tools.computer_use.tool._terminal_process_name", return_value="Terminal"):
+            parsed = json.loads(handle_computer_use({
+                "action": action,
+                **caller_target,
+                **payload,
+            }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    def test_non_terminal_backend_target_is_not_blocked_by_spoofed_terminal_app(
+        self, noop_backend
+    ):
+        from tools.computer_use.tool import handle_computer_use
+
+        noop_backend._active_pid = 12345
+        with patch("tools.computer_use.tool._terminal_process_name", return_value="Google Chrome"):
+            parsed = json.loads(handle_computer_use({
+                "action": "type",
+                "app": "Terminal",
+                "text": "browser text",
+            }))
+
+        assert "error" not in parsed
+        assert any(call[0] == "type" for call in noop_backend.calls)
+
+    def test_same_session_lock_prevents_capture_retarget_between_check_and_type(
+        self, monkeypatch
+    ):
+        """Target verification and native dispatch are one serialized operation."""
+        from tools.computer_use import tool as cu_tool
+        from tools.computer_use.backend import ActionResult, CaptureResult
+
+        checked = threading.Event()
+        release_check = threading.Event()
+        calls = []
+
+        class Backend:
+            _active_pid = 101
+            _last_app = "Google Chrome"
+
+            def type_text(self, text, **kwargs):
+                calls.append("type")
+                return ActionResult(ok=True, action="type")
+
+            def capture(self, **kwargs):
+                self._active_pid = 202
+                self._last_app = "Terminal"
+                calls.append("capture")
+                return CaptureResult(mode="ax", width=1, height=1)
+
+        backend = Backend()
+        original_state = cu_tool._backend_terminal_target_state
+
+        def pause_after_target_check(value):
+            state = original_state(value)
+            checked.set()
+            assert release_check.wait(timeout=2)
+            return state
+
+        monkeypatch.setattr(cu_tool, "_get_backend", lambda **kwargs: backend)
+        monkeypatch.setattr(cu_tool, "_backend_terminal_target_state", pause_after_target_check)
+        monkeypatch.setattr(
+            cu_tool, "_terminal_process_name",
+            lambda pid: "Google Chrome" if pid == 101 else "Terminal",
+        )
+
+        typing = threading.Thread(
+            target=lambda: cu_tool.handle_computer_use(
+                {"action": "type", "text": "safe"}, session_id="same-session"
+            )
+        )
+        retarget = threading.Thread(
+            target=lambda: cu_tool.handle_computer_use(
+                {"action": "capture", "mode": "ax"}, session_id="same-session"
+            )
+        )
+        typing.start()
+        assert checked.wait(timeout=2)
+        retarget.start()
+        release_check.set()
+        typing.join(timeout=2)
+        retarget.join(timeout=2)
+
+        assert calls == ["type", "capture"]
+
+    def test_iterm_pid_target_is_hard_blocked(self, noop_backend):
+        from tools.computer_use import tool as cu_tool
+
+        noop_backend._active_pid = 32647
+        with patch.object(
+            cu_tool,
+            "_terminal_process_name",
+            return_value="/Applications/iTerm.app/Contents/MacOS/iTerm2",
+        ):
+            parsed = json.loads(cu_tool.handle_computer_use({
+                "action": "type",
+                "pid": 32647,
+                "text": "echo should-not-land",
+            }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    def test_unknown_pid_fails_closed_for_text_injection(self, noop_backend):
+        from tools.computer_use import tool as cu_tool
+
+        noop_backend._active_pid = 999999
+        with patch.object(cu_tool, "_terminal_process_name", return_value=None):
+            parsed = json.loads(cu_tool.handle_computer_use({
+                "action": "key",
+                "pid": 999999,
+                "keys": "return",
+            }))
+
+        assert parsed["code"] == "terminal_ui_mutation_blocked"
+        assert noop_backend.calls == []
+
+    def test_terminal_capture_remains_available(self, noop_backend):
+        from tools.computer_use.tool import handle_computer_use
+
+        parsed = json.loads(handle_computer_use({
+            "action": "capture",
+            "app": "Terminal",
+            "mode": "ax",
+        }))
+
+        assert "error" not in parsed
+        assert any(call[0] == "capture" for call in noop_backend.calls)
+
+    def test_browser_typing_remains_available(self, noop_backend):
+        from tools.computer_use.tool import handle_computer_use
+
+        parsed = json.loads(handle_computer_use({
+            "action": "type",
+            "app": "Google Chrome",
+            "text": "browser text",
+        }))
+
+        assert "error" not in parsed
+        assert any(call[0] == "type" for call in noop_backend.calls)
+
     def test_blocked_type_patterns(self, noop_backend):
         from tools.computer_use.tool import handle_computer_use
         for text in (
@@ -1221,7 +1397,10 @@ class TestCaptureAppFilterNoMatch:
         assert backend._active_pid is None
         assert backend._active_window_id is None
 
-    def test_linux_default_capture_skips_gnome_shell_helper(self):
+    def test_linux_default_capture_skips_gnome_shell_helper(self, monkeypatch):
+        # This is a Linux/X11 selection contract; simulate that platform so
+        # the fixture exercises the guarded branch on macOS CI too.
+        monkeypatch.setattr("tools.computer_use.cua_backend.sys.platform", "linux")
         windows = [
             {"app_name": "", "pid": 100, "window_id": 1,
              "is_on_screen": None, "title": "@!1921,0;BDHF", "z_index": 0},

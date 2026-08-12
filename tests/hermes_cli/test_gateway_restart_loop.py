@@ -296,6 +296,108 @@ class TestTerminalToolGatewayLifecycleGuard:
         assert result["exit_code"] == 1
         assert "Blocked" in result["error"]
 
+    @pytest.mark.parametrize("command", [
+        "hermes gateway restart",
+        "hermes update --yes",
+    ])
+    def test_gateway_session_identity_blocks_lifecycle_when_env_is_scrubbed(
+        self, monkeypatch, command
+    ):
+        """Gateway ContextVars remain authoritative when child env is scrubbed."""
+        import tools.terminal_tool as tt
+        from gateway.session_context import reset_session_vars, set_session_vars
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=False)
+        monkeypatch.setattr(
+            tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True}
+        )
+        tokens = set_session_vars(platform="telegram", session_key="gateway-chat")
+        try:
+            result = json.loads(tt.terminal_tool(command=command))
+        finally:
+            reset_session_vars()
+
+        assert result["exit_code"] == 1
+        assert "Blocked" in result["error"]
+        if command.startswith("hermes update"):
+            assert "external trusted release process" in result["error"]
+            assert "dedicated /update" not in result["error"]
+
+    @pytest.mark.parametrize("command", [
+        "python -m hermes_cli.main update",
+        "python -m hermes_cli.main gateway restart",
+        "uv run hermes update",
+        "env HERMES_PROFILE=ops hermes update",
+    ])
+    def test_gateway_session_identity_blocks_wrapped_hermes_lifecycle_commands(
+        self, monkeypatch, command
+    ):
+        """Wrappers cannot hide lifecycle updates from a gateway terminal turn."""
+        import tools.terminal_tool as tt
+        from gateway.session_context import reset_session_vars, set_session_vars
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=False)
+        monkeypatch.setattr(
+            tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True}
+        )
+        tokens = set_session_vars(platform="telegram", session_key="gateway-chat")
+        try:
+            result = json.loads(tt.terminal_tool(command=command))
+        finally:
+            reset_session_vars()
+
+        assert result["exit_code"] == 1
+        assert "Blocked" in result["error"]
+
+    @pytest.mark.parametrize("content", [
+        "python -m hermes_cli.main update\n",
+        "uv run hermes gateway restart\n",
+    ])
+    def test_gateway_session_blocks_wrapped_hermes_command_in_referenced_script(
+        self, monkeypatch, tmp_path, content
+    ):
+        import tools.terminal_tool as tt
+        from gateway.session_context import reset_session_vars, set_session_vars
+
+        script = tmp_path / "wrapped-lifecycle.sh"
+        script.write_text(content, encoding="utf-8")
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=False)
+        monkeypatch.setattr(
+            tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True}
+        )
+        tokens = set_session_vars(platform="telegram", session_key="gateway-chat")
+        try:
+            result = json.loads(tt.terminal_tool(command=f"/bin/bash {script}"))
+        finally:
+            reset_session_vars()
+
+        assert result["exit_code"] == 1
+        assert "Blocked" in result["error"]
+
+    @pytest.mark.parametrize("command", [
+        "python -m unrelated.module update",
+        "uv run pytest tests/test_update.py",
+        "env FOO=bar python -c 'print(1)'",
+    ])
+    def test_gateway_session_allows_unrelated_python_uv_and_env_commands(
+        self, monkeypatch, command
+    ):
+        import tools.terminal_tool as tt
+
+        calls = []
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+        monkeypatch.setattr(
+            tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True}
+        )
+        tt._active_environments["default"].execute = lambda cmd, **kwargs: (
+            calls.append(cmd) or {"returncode": 0, "output": "ok"}
+        )
+
+        result = json.loads(tt.terminal_tool(command=command))
+
+        assert result["exit_code"] == 0
+        assert calls == [command]
+
     def test_blocks_lifecycle_command_hidden_in_referenced_script(
         self, monkeypatch, tmp_path
     ):

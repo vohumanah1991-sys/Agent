@@ -31,6 +31,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
 from gateway.config import coerce_systemd_watchdog_seconds, load_gateway_config
 from gateway.status import terminate_pid
+from hermes_cli.lifecycle_lock import LifecycleContentionError, lifecycle_serialized
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -241,6 +242,13 @@ def _is_pid_ancestor_of_current_process(target_pid: int) -> bool:
 
 def _request_gateway_self_restart(pid: int) -> bool:
     """Ask a running gateway ancestor to restart itself asynchronously."""
+    # Service restart functions already own lifecycle.lock. Sending SIGUSR1
+    # from under that lock would make the target deadlock trying to acquire the
+    # same lock in begin_inband_restart(). Those callers use the signed
+    # planned-stop/SIGTERM path while retaining ownership through the drain.
+    from hermes_cli import lifecycle_lock as _lifecycle_lock
+    if _lifecycle_lock.lifecycle_lock_owned_by_current_thread():
+        return False
     if not hasattr(signal, "SIGUSR1"):
         return False
     if not _is_pid_ancestor_of_current_process(pid):
@@ -278,6 +286,9 @@ def _graceful_restart_via_sigusr1(pid: int, drain_timeout: float) -> bool:
         False if SIGUSR1 couldn't be sent or the process didn't exit in
         time (caller should fall back to a harder restart path).
     """
+    from hermes_cli import lifecycle_lock as _lifecycle_lock
+    if _lifecycle_lock.lifecycle_lock_owned_by_current_thread():
+        return False
     if not hasattr(signal, "SIGUSR1"):
         return False
     if pid <= 0:
@@ -1495,6 +1506,7 @@ def _gateway_list() -> None:
         print(" — ".join(parts))
 
 
+@lifecycle_serialized("gateway process termination")
 def kill_gateway_processes(
     force: bool = False, exclude_pids: set | None = None, all_profiles: bool = False
 ) -> int:
@@ -1508,10 +1520,19 @@ def kill_gateway_processes(
             through to :func:`find_gateway_pids`.
     """
     pids = find_gateway_pids(exclude_pids=exclude_pids, all_profiles=all_profiles)
+    if all_profiles and pids:
+        raise RuntimeError(
+            "Refusing unscoped all-profile process termination: each profile "
+            "must be stopped through its own lifecycle owner so receipts bind "
+            "the correct HERMES_HOME"
+        )
     killed = 0
 
     for pid in pids:
         try:
+            from gateway.status import write_planned_stop_marker
+            if not write_planned_stop_marker(pid, action="stop"):
+                raise RuntimeError(f"could not authorize gateway stop for PID {pid}")
             terminate_pid(pid, force=force)
             killed += 1
         except ProcessLookupError:
@@ -1565,11 +1586,16 @@ def _reap_unsupervised_gateway_orphans(extra_exclude: set | None = None) -> bool
         return False
 
     reaped = False
+    authorized_orphans: list[int] = []
     for pid in orphans:
         try:
-            write_planned_stop_marker(pid)
+            authorized = write_planned_stop_marker(pid)
         except Exception:
-            pass
+            authorized = False
+        if not authorized:
+            print(f"⚠ Refusing unreceipted SIGTERM for orphan gateway PID {pid}")
+            continue
+        authorized_orphans.append(pid)
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -1583,7 +1609,7 @@ def _reap_unsupervised_gateway_orphans(extra_exclude: set | None = None) -> bool
     # running until a follow-up SIGKILL — wait briefly, then force-kill
     # any survivor so the replacement can bind the port cleanly.
     deadline = time.monotonic() + 5.0
-    survivors = list(orphans)
+    survivors = list(authorized_orphans)
     while survivors and time.monotonic() < deadline:
         survivors = [p for p in survivors if _pid_exists(p)]
         if survivors:
@@ -1597,6 +1623,7 @@ def _reap_unsupervised_gateway_orphans(extra_exclude: set | None = None) -> bool
     return reaped
 
 
+@lifecycle_serialized("gateway process stop")
 def stop_profile_gateway() -> bool:
     """Stop only the gateway for the current profile (HERMES_HOME-scoped).
 
@@ -1629,9 +1656,12 @@ def stop_profile_gateway() -> bool:
     try:
         from gateway.status import write_planned_stop_marker
 
-        write_planned_stop_marker(pid)
+        authorized = write_planned_stop_marker(pid)
     except Exception:
-        pass
+        authorized = False
+    if not authorized:
+        print(f"⚠ Refusing unreceipted SIGTERM for gateway PID {pid}")
+        return False
 
     try:
         os.kill(pid, signal.SIGTERM)
@@ -3450,20 +3480,18 @@ def systemd_start(system: bool = False):
     print(f"✓ {_service_scope_label(system).capitalize()} service started")
 
 
+@lifecycle_serialized("systemd gateway stop")
 def systemd_stop(system: bool = False):
     system = _select_systemd_scope(system)
     if system:
         _require_root_for_system_service("stop")
     _require_service_installed("stop", system=system)
     _sync_hermes_home_from_systemd_unit(system=system)
-    try:
-        from gateway.status import get_running_pid, write_planned_stop_marker
+    from gateway.status import get_running_pid, write_planned_stop_marker
 
-        pid = get_running_pid(cleanup_stale=False)
-        if pid is not None:
-            write_planned_stop_marker(pid)
-    except Exception:
-        pass
+    pid = get_running_pid(cleanup_stale=False)
+    if pid is not None and not write_planned_stop_marker(pid):
+        raise RuntimeError("could not authorize systemd gateway stop")
     try:
         _run_systemctl(
             ["stop", get_service_name()], system=system, check=True, timeout=90
@@ -3478,6 +3506,7 @@ def systemd_stop(system: bool = False):
     print(f"✓ {_service_scope_label(system).capitalize()} service stopped")
 
 
+@lifecycle_serialized("systemd gateway restart")
 def systemd_restart(system: bool = False):
     system = _select_systemd_scope(system)
     if system:
@@ -3524,6 +3553,9 @@ def systemd_restart(system: bool = False):
             if _systemd_service_is_start_limited(system=system):
                 return
 
+        from gateway.status import write_planned_stop_marker
+        if not write_planned_stop_marker(pid, action="restart"):
+            raise RuntimeError("could not authorize systemd gateway restart")
         print(
             f"⚠ Graceful restart did not complete within {int(wait_budget)}s; "
             "forcing a service restart..."
@@ -4094,6 +4126,11 @@ def generate_launchd_plist() -> str:
     log_dir.mkdir(parents=True, exist_ok=True)
     label = get_launchd_label()
     profile_arg = _profile_arg(hermes_home)
+    # launchd escalates a service stop from SIGTERM to SIGKILL at ExitTimeOut.
+    # Mirror the systemd service budget: preserve 30s for post-drain teardown
+    # and a 60s minimum when the configured drain is immediate or short.
+    _drain_timeout = int(_get_restart_drain_timeout() or 0)
+    exit_timeout = max(60, _drain_timeout + 30)
     # Build a sane PATH for the launchd plist.  launchd provides only a
     # minimal default (/usr/bin:/bin:/usr/sbin:/sbin) which misses Homebrew,
     # nvm, cargo, etc.  We prepend venv/bin and node_modules/.bin (matching
@@ -4190,13 +4227,13 @@ def generate_launchd_plist() -> str:
 
     <!-- ThrottleInterval raises launchd's default 10s minimum respawn interval
          to 30s so a crash-looping gateway can't hammer launchd into a rapid
-         respawn storm; ExitTimeOut gives the gateway 25s of graceful-drain
-         headroom before launchd escalates from SIGTERM to SIGKILL on stop. -->
+         respawn storm; ExitTimeOut covers the configured graceful drain plus
+         teardown headroom before launchd escalates from SIGTERM to SIGKILL. -->
     <key>ThrottleInterval</key>
     <integer>30</integer>
 
     <key>ExitTimeOut</key>
-    <integer>25</integer>
+    <integer>{exit_timeout}</integer>
 {nofile_block}
     <key>StandardOutPath</key>
     <string>{log_dir}/gateway.log</string>
@@ -4432,6 +4469,7 @@ def refresh_launchd_plist_if_needed() -> bool:
     return True
 
 
+@lifecycle_serialized("gateway service installation")
 def launchd_install(force: bool = False):
     plist_path = get_launchd_plist_path()
 
@@ -4473,6 +4511,7 @@ def launchd_install(force: bool = False):
     print(f"  tail -f {_dhh()}/logs/gateway.log  # View logs")
 
 
+@lifecycle_serialized("gateway service removal")
 def launchd_uninstall():
     plist_path = get_launchd_plist_path()
     label = get_launchd_label()
@@ -4489,6 +4528,7 @@ def launchd_uninstall():
     print("✓ Service uninstalled")
 
 
+@lifecycle_serialized("gateway service start")
 def launchd_start():
     plist_path = get_launchd_plist_path()
     label = get_launchd_label()
@@ -4547,17 +4587,15 @@ def launchd_start():
     _clear_launchd_unsupported_marker()
 
 
+@lifecycle_serialized("gateway service stop")
 def launchd_stop():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"
-    try:
-        from gateway.status import get_running_pid, write_planned_stop_marker
+    from gateway.status import get_running_pid, write_planned_stop_marker
 
-        pid = get_running_pid(cleanup_stale=False)
-        if pid is not None:
-            write_planned_stop_marker(pid)
-    except Exception:
-        pass
+    pid = get_running_pid(cleanup_stale=False)
+    if pid is not None and not write_planned_stop_marker(pid):
+        raise RuntimeError("could not authorize launchd gateway stop")
     # bootout unloads the service definition so KeepAlive doesn't respawn
     # the process.  A plain `kill SIGTERM` only signals the process — launchd
     # immediately restarts it because KeepAlive is unconditionally true.
@@ -4630,6 +4668,7 @@ def _wait_for_gateway_exit(
     return True
 
 
+@lifecycle_serialized("gateway service restart")
 def launchd_restart():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"
@@ -4643,6 +4682,9 @@ def launchd_restart():
             _clear_launchd_unsupported_marker()
             return
         if pid is not None:
+            from gateway.status import write_planned_stop_marker
+            if not write_planned_stop_marker(pid, action="restart"):
+                raise RuntimeError("could not authorize launchd gateway restart")
             # Announce the drain BEFORE waiting on it. This wait can run for
             # the full drain budget (180s by default) while the old gateway
             # finishes in-flight agent runs, and it streams into surfaces with
@@ -6860,6 +6902,9 @@ def gateway_command(args):
         # sudo. Same exit code as before — just gives the wizard a way to
         # intercept the same condition with friendlier guidance before the
         # error is raised.
+        print(str(e))
+        sys.exit(1)
+    except LifecycleContentionError as e:
         print(str(e))
         sys.exit(1)
 

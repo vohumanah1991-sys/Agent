@@ -702,7 +702,8 @@ class TestFTS5Search:
         db.append_message("s1", role="user", content="after")
 
         statements = []
-        read_conn = db._get_read_conn() or db._conn
+        with db._read_ctx() as read_conn:
+            pass
         traced_connections = [db._conn]
         if read_conn is not db._conn:
             traced_connections.append(read_conn)
@@ -4470,8 +4471,8 @@ class TestPerformancePragmasEndToEnd:
         import hermes_state
 
         # Local venvs may bundle a WAL-reset-vulnerable SQLite (e.g. 3.46.0),
-        # which would silently disable WAL and skip the per-thread reader
-        # path. Force WAL eligibility so _get_read_conn is truly exercised
+        # which would silently disable WAL and skip the pooled reader path.
+        # Force WAL eligibility so the reader path is truly exercised
         # (established pattern used by the WAL tests above).
         monkeypatch.setattr(
             hermes_state,
@@ -4503,10 +4504,10 @@ class TestPerformancePragmasEndToEnd:
         try:
             # Writer connection.
             assert self._read(db._conn) == self.CONFIGURED
-            # WAL per-thread reader.
-            rconn = db._get_read_conn()
-            assert rconn is not None, "WAL reader expected on local filesystem"
-            assert self._read(rconn) == self.CONFIGURED
+            # WAL pooled reader.
+            with db._read_ctx() as rconn:
+                assert rconn is not db._conn, "WAL reader expected on local filesystem"
+                assert self._read(rconn) == self.CONFIGURED
         finally:
             db.close()
 
@@ -4527,9 +4528,9 @@ class TestPerformancePragmasEndToEnd:
         db = SessionDB(db_path=db_path)
         try:
             assert self._read(db._conn) == defaults
-            rconn = db._get_read_conn()
-            if rconn is not None:
-                assert self._read(rconn) == defaults
+            with db._read_ctx() as rconn:
+                if rconn is not db._conn:
+                    assert self._read(rconn) == defaults
         finally:
             db.close()
 

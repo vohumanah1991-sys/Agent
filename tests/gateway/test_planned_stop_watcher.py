@@ -23,20 +23,30 @@ from gateway.run import _run_planned_stop_watcher
 from gateway import status as status_mod
 
 
-def _write_self_marker(marker, *, stale: bool = False):
-    """Write a planned-stop marker that targets the CURRENT process.
-
-    The watcher only fires for markers naming our PID + start_time (the
-    fix for issue #34597), so tests that expect a fire must write a
-    self-targeting marker. Pass ``stale=True`` to backdate ``written_at``
-    past the TTL.
-    """
+def _write_self_marker(marker, monkeypatch, *, stale: bool = False):
+    """Write a signed planned-stop marker targeting the current process."""
     written_at = "2000-01-01T00:00:00+00:00" if stale else status_mod._utc_now_iso()
+    home = marker.parent
+    monkeypatch.setattr(status_mod, "_get_process_hermes_home", lambda: home)
+    from gateway.lifecycle_provenance import issue_authorization
+
+    start_time = status_mod._get_process_start_time(os.getpid())
+    authorization = issue_authorization(
+        action="stop",
+        target_pid=os.getpid(),
+        target_start_token=start_time,
+        actor="test",
+        reason="planned stop watcher test",
+        home=home,
+        require_lifecycle_lock=False,
+    )
     record = {
         "target_pid": os.getpid(),
-        "target_start_time": status_mod._get_process_start_time(os.getpid()),
+        "target_start_time": start_time,
         "stopper_pid": os.getpid(),
         "written_at": written_at,
+        "authorization_id": authorization.authorization_id,
+        "action": "stop",
     }
     marker.write_text(json.dumps(record), encoding="utf-8")
 
@@ -74,7 +84,7 @@ def test_watcher_fires_shutdown_when_marker_appears(tmp_path, monkeypatch):
     stop_event = threading.Event()
 
     # Drop a self-targeting marker before the thread starts.
-    _write_self_marker(marker)
+    _write_self_marker(marker, monkeypatch)
 
     watcher = threading.Thread(
         target=_run_planned_stop_watcher,
@@ -180,9 +190,9 @@ def test_watcher_does_not_fire_for_foreign_pid_marker(tmp_path, monkeypatch):
         f"Watcher fired on a foreign-PID marker (#34597 regression): {loop._captured}"
     )
     shutdown_handler.assert_not_called()
-    # Foreign (but live) marker is left in place — it may still belong to
-    # the process it names.
-    assert marker.exists()
+    # A marker with no authenticated receipt is invalid for every process and
+    # is removed instead of being left as a future shutdown trigger.
+    assert not marker.exists()
 
 
 def test_planned_stop_marker_targets_self_probe_is_non_destructive(tmp_path, monkeypatch):
@@ -192,7 +202,7 @@ def test_planned_stop_marker_targets_self_probe_is_non_destructive(tmp_path, mon
     thread, so the watcher's probe must leave a matching marker intact.
     """
     marker = tmp_path / ".gateway-planned-stop.json"
-    _write_self_marker(marker)
+    _write_self_marker(marker, monkeypatch)
     monkeypatch.setattr(status_mod, "_get_planned_stop_marker_path", lambda: marker)
 
     assert status_mod.planned_stop_marker_targets_self() is True

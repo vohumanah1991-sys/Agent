@@ -28,6 +28,7 @@ through the board.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -230,6 +231,41 @@ def _connect(board: Optional[str] = None):
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 
 
+def _adaptive_supervisor_for_block(
+    kind: Optional[str], board: Optional[str] = None
+):
+    """Resolve an exact-board supervisor config for one recoverable block."""
+    if kind not in {"recoverable", "transient"}:
+        return None, None
+    try:
+        from hermes_cli.config import load_config
+        from hermes_cli.kanban_db import get_current_board
+        from hermes_cli.kanban_supervisor import resolve_adaptive_supervisor_config
+
+        configured = resolve_adaptive_supervisor_config(load_config())
+        board_slug = (
+            str(board).strip()
+            if board is not None and str(board).strip()
+            else os.environ.get("HERMES_KANBAN_BOARD") or get_current_board()
+        )
+        if not (
+            configured.applies_to(board_slug)
+            and kind in configured.eligible_block_kinds
+        ):
+            return None, board_slug
+        return configured, board_slug
+    except Exception:
+        return None, None
+
+
+def _adaptive_supervisor_accepts_block(
+    kind: Optional[str], board: Optional[str] = None
+) -> bool:
+    """Check whether an exact-board supervisor can atomically own the block."""
+    configured, _board_slug = _adaptive_supervisor_for_block(kind, board)
+    return configured is not None
+
+
 def _goal_judge_available() -> bool:
     """True when an auxiliary client is configured for the goal judge.
 
@@ -251,16 +287,42 @@ def _goal_judge_available() -> bool:
     return client is not None and bool(model)
 
 
-def _goal_mode_handoff_rejection(task, evidence: str) -> Optional[str]:
-    """Return a rejection reason when a goal-mode terminal handoff is premature."""
+def _goal_mode_handoff_rejection(
+    task,
+    evidence: Optional[str] = None,
+    *,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    created_cards: Optional[list[str]] = None,
+) -> Optional[str]:
+    """Judge one card's scoped handoff using structured, redacted evidence."""
     if not task or not task.goal_mode or not _goal_judge_available():
         return None
+    handoff = {
+        "summary": redact_sensitive_text(
+            str(summary if summary is not None else evidence or ""), force=True
+        ),
+        "verification": (
+            {
+                str(key): redact_sensitive_text(str(value), force=True)
+                for key, value in metadata.items()
+            }
+            if isinstance(metadata, dict)
+            else {}
+        ),
+        "continuation_cards": [str(card) for card in (created_cards or [])],
+    }
     verdict = "done"
     reason = ""
     try:
         verdict, reason, _, _, _ = judge_goal(
-            goal=f"{task.title}\n\n{task.body or ''}".strip(),
-            last_response=evidence.strip(),
+            goal=(
+                "Evaluate only this card's scoped role and acceptance criteria; "
+                "do not require downstream implementation assigned to validated "
+                "continuation cards.\n\n"
+                f"{task.title}\n\n{task.body or ''}"
+            ).strip(),
+            last_response=json.dumps(handoff, sort_keys=True),
         )
     except Exception as judge_exc:
         # Keep the existing fail-open semantics: an unavailable/broken
@@ -271,6 +333,20 @@ def _goal_mode_handoff_rejection(task, evidence: str) -> Optional[str]:
             exc_info=True,
         )
     return reason if verdict != "done" else None
+
+
+def _record_goal_judge_rejection(kb, conn, task, rejection: str) -> int:
+    """Persist a stable rejection fingerprint and return its recurrence count."""
+    fingerprint = hashlib.sha256(
+        f"{task.id}\0{str(rejection).strip().lower()}".encode()
+    ).hexdigest()
+    return kb.record_completion_judge_rejection(
+        conn,
+        task.id,
+        reason=rejection,
+        fingerprint=fingerprint,
+        expected_run_id=_worker_run_id(task.id),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -752,11 +828,45 @@ def _handle_complete(args: dict, **kw) -> str:
             # Only enforce when a judge is actually reachable — see
             # _goal_judge_available for why an unavailable judge fails open.
             task = kb.get_task(conn, tid)
+            verified_cards = []
+            if created_cards:
+                verified_cards, phantom_cards = kb._verify_created_cards(
+                    conn, tid, created_cards
+                )
+                if phantom_cards:
+                    return tool_error(
+                        "kanban_complete blocked: continuation evidence includes "
+                        f"unverified task ids: {', '.join(phantom_cards)}."
+                    )
             rejection = _goal_mode_handoff_rejection(
                 task,
-                (summary or result or "").strip(),
+                summary=(summary or result or "").strip(),
+                metadata=metadata,
+                created_cards=verified_cards,
             )
             if rejection is not None:
+                recurrence = _record_goal_judge_rejection(kb, conn, task, rejection)
+                if recurrence >= 2:
+                    blocked = kb.block_task(
+                        conn,
+                        tid,
+                        reason=(
+                            "completion-judge-loop: identical completion "
+                            "rejection repeated; human review required"
+                        ),
+                        kind="needs_input",
+                        fingerprint=f"completion-judge:{tid}",
+                        expected_run_id=_worker_run_id(tid),
+                    )
+                    if blocked:
+                        return tool_error(
+                            "Completion judge repeated an identical rejection; task "
+                            "was blocked for human review without marking it complete."
+                        )
+                    return tool_error(
+                        "Completion judge repeated an identical rejection; the "
+                        "incident was persisted but task blocking lost its run CAS."
+                    )
                 return tool_error(
                     f"Goal completion rejected by judge: {rejection}. "
                     f"To proceed, either: (1) provide explicit acceptance "
@@ -832,6 +942,9 @@ def _handle_block(args: dict, **kw) -> str:
         return tool_error("reason is required — explain what input you need")
     reason = redact_sensitive_text(str(reason), force=True)
     kind = args.get("kind")
+    fingerprint = args.get("fingerprint")
+    if fingerprint is not None:
+        fingerprint = redact_sensitive_text(str(fingerprint), force=True).strip() or None
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
@@ -851,26 +964,84 @@ def _handle_block(args: dict, **kw) -> str:
         # and `transient` (or an unset kind) route back through
         # kanban_complete, which the judge now gates.
         task = kb.get_task(conn, tid)
-        if (
-            task
-            and task.goal_mode
-            and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS
-        ):
-            conn.close()
-            return tool_error(
-                f"goal_mode tasks can only block with kind in "
-                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). "
-                f"If the task is actually finished or cannot proceed for "
-                f"another reason, call kanban_complete instead — the "
-                f"completion judge will evaluate it."
+        adaptive_config = None
+        adaptive_board = None
+        if task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS:
+            adaptive_config, adaptive_board = _adaptive_supervisor_for_block(
+                kind, args.get("board")
             )
+            if adaptive_config is None or adaptive_board is None:
+                conn.close()
+                return tool_error(
+                    f"goal_mode tasks can only block with kind in "
+                    f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} unless an enabled "
+                    f"adaptive supervisor atomically owns recoverable/transient "
+                    f"blocks on this exact board (got {kind!r}). "
+                    f"If the task is actually finished or cannot proceed for "
+                    f"another reason, call kanban_complete instead — the "
+                    f"completion judge will evaluate it."
+                )
         try:
-            ok = kb.block_task(
-                conn, tid,
-                reason=reason,
-                kind=kind,
-                expected_run_id=_worker_run_id(tid),
-            )
+            # Legacy workers used `review-required:` without naming a reviewer.
+            # Auto-routing that ambiguous sentinel leaves the implementer
+            # assigned and can dispatch the same profile as its own reviewer—or
+            # bypass an external/human gate. Park it as a visible human gate.
+            # New workers must call kanban_request_review with an explicit
+            # reviewer for autonomous same-card review.
+            if reason.lower().startswith("review-required:"):
+                ok = kb.block_task(
+                    conn,
+                    tid,
+                    reason=reason,
+                    kind="needs_input",
+                    expected_run_id=_worker_run_id(tid),
+                )
+                if not ok:
+                    return tool_error(
+                        "could not park legacy review block as a human gate "
+                        "(run state changed)"
+                    )
+                run = kb.latest_run(conn, tid)
+                return _ok(
+                    task_id=tid,
+                    run_id=run.id if run else None,
+                    status="blocked",
+                    block_kind="needs_input",
+                    legacy_review_requires_explicit_reviewer=True,
+                )
+            supervisor_id = None
+            if adaptive_config is not None and adaptive_board is not None:
+                from hermes_cli.kanban_supervisor import (
+                    RecoveryReservationError,
+                    block_and_reserve_recovery,
+                )
+
+                try:
+                    supervisor_id = block_and_reserve_recovery(
+                        conn,
+                        board=adaptive_board,
+                        config=adaptive_config,
+                        task_id=tid,
+                        reason=reason,
+                        kind=str(kind),
+                        fingerprint=fingerprint,
+                        expected_run_id=_worker_run_id(tid),
+                    )
+                    ok = True
+                except RecoveryReservationError as exc:
+                    return tool_error(
+                        "kanban_block refused: no durable adaptive recovery "
+                        f"owner was reserved ({exc}). The task remains in-flight."
+                    )
+            else:
+                ok = kb.block_task(
+                    conn,
+                    tid,
+                    reason=reason,
+                    kind=kind,
+                    fingerprint=fingerprint,
+                    expected_run_id=_worker_run_id(tid),
+                )
             if not ok:
                 return tool_error(
                     f"could not block {tid} (unknown id or not in "
@@ -885,6 +1056,7 @@ def _handle_block(args: dict, **kw) -> str:
                 run_id=run.id if run else None,
                 status=landed.status if landed else "blocked",
                 block_kind=kind,
+                recovery_task_id=supervisor_id,
             )
         finally:
             conn.close()
@@ -937,8 +1109,34 @@ def _handle_request_review(args: dict, **kw) -> str:
         kb, conn = _connect(board=board)
         try:
             task = kb.get_task(conn, tid)
-            rejection = _goal_mode_handoff_rejection(task, summary)
+            rejection = _goal_mode_handoff_rejection(
+                task,
+                summary=summary,
+                metadata=metadata,
+            )
             if rejection is not None:
+                recurrence = _record_goal_judge_rejection(kb, conn, task, rejection)
+                if recurrence >= 2:
+                    blocked = kb.block_task(
+                        conn,
+                        tid,
+                        reason=(
+                            "completion-judge-loop: identical review handoff "
+                            "rejection repeated; human review required"
+                        ),
+                        kind="needs_input",
+                        fingerprint=f"completion-judge:{tid}",
+                        expected_run_id=_worker_run_id(tid),
+                    )
+                    if blocked:
+                        return tool_error(
+                            "Completion judge repeated an identical rejection; task "
+                            "was blocked for human review without bypassing review."
+                        )
+                    return tool_error(
+                        "Completion judge repeated an identical rejection; the "
+                        "incident was persisted but task blocking lost its run CAS."
+                    )
                 return tool_error(
                     f"Goal review handoff rejected by judge: {rejection}. "
                     "Provide acceptance evidence matching the card before "
@@ -1859,12 +2057,16 @@ KANBAN_BLOCK_SCHEMA = {
         "Set ``kind`` to say which: 'dependency' (waiting on another task — "
         "goes to todo and auto-resumes when that task finishes, no human "
         "needed), 'needs_input' (you need a human decision/answer), "
-        "'capability' (a hard wall: no access, missing credentials, an action "
-        "no agent can do), or 'transient' (a flaky failure that may clear). "
-        "``reason`` is shown to the human on the board. If a task keeps "
-        "getting unblocked and re-blocked for the same reason, it is "
-        "auto-escalated to triage. Use for genuine blockers only — don't "
-        "block on things you can resolve yourself."
+        "'capability' (a hard wall: no access, missing credentials, or an action "
+        "no agent can do), 'recoverable' (an engineering/graph failure an "
+        "enabled supervisor may repair), or 'transient' (a flaky failure that "
+        "may clear). "
+        "``reason`` is shown to the human on the board. Provide a stable "
+        "``fingerprint`` for bounded automated recovery: repeating it counts "
+        "as no progress, while a changed failure class resets the recurrence "
+        "streak. If a task keeps getting unblocked and re-blocked for the same "
+        "failure, it is auto-escalated to triage. Use for genuine blockers "
+        "only — don't block on things you can resolve yourself."
     ),
     "parameters": {
         "type": "object",
@@ -1883,11 +2085,30 @@ KANBAN_BLOCK_SCHEMA = {
             },
             "kind": {
                 "type": "string",
-                "enum": ["dependency", "needs_input", "capability", "transient"],
+                "enum": [
+                    "dependency",
+                    "needs_input",
+                    "capability",
+                    "recoverable",
+                    "transient",
+                ],
                 "description": (
                     "Why you're blocked. 'dependency' waits in todo and "
-                    "resumes automatically; the others surface to a human. "
-                    "Omit only if none apply."
+                    "resumes automatically; 'recoverable'/'transient' may "
+                    "route to an explicitly enabled adaptive supervisor; "
+                    "'needs_input'/'capability' remain human gates. Omit only "
+                    "if none apply."
+                ),
+            },
+            "fingerprint": {
+                "type": "string",
+                "description": (
+                    "Optional stable failure-class identifier for bounded "
+                    "recovery loops (for example "
+                    "'pytest:provider-fallback:assertion'). Reusing the same "
+                    "fingerprint counts as no progress; changing it records a "
+                    "new failure class and resets recurrence accounting. Do not "
+                    "include secrets or raw PII."
                 ),
             },
             "board": _board_schema_prop(),

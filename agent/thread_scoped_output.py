@@ -109,7 +109,13 @@ def _ensure_installed(attr: str, passthrough: TextIO) -> "_ThreadRoutingStream":
     with _install_lock:
         proxy = _installed.get(attr)
         current = getattr(sys, attr, None)
-        if proxy is not None and current is proxy:
+        if proxy is not None:
+            # A caller may temporarily replace sys.stdout/stderr (for example
+            # with redirect_stdout). Reinstall the original proxy but never
+            # adopt that short-lived stream as its passthrough: it may close
+            # after the redirect exits.
+            if current is not proxy:
+                setattr(sys, attr, proxy)
             return proxy
         # Capture whatever is currently bound as the passthrough. If a prior
         # global redirect_stdout is active, route non-silenced threads to that

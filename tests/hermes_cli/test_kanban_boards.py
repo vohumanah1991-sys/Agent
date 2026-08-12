@@ -182,6 +182,17 @@ class TestBoardCRUD:
         # Slug must not change.
         assert kb.board_exists("slug-immutable")
 
+    def test_dispatch_enabled_defaults_true(self, fresh_home):
+        # Pre-existing board.json files (written before the field existed)
+        # must remain gateway-automation enabled by default.
+        kb.create_board("legacy-board")
+        assert kb.read_board_metadata("legacy-board")["dispatch_enabled"] is True
+
+    def test_dispatch_enabled_override_false(self, fresh_home):
+        kb.create_board("quiet-board")
+        kb.write_board_metadata("quiet-board", dispatch_enabled=False)
+        assert kb.read_board_metadata("quiet-board")["dispatch_enabled"] is False
+
 
 # ---------------------------------------------------------------------------
 # Connection isolation

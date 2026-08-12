@@ -21,7 +21,11 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.auxiliary_client import _fallback_entry_timeout, _call_fallback_candidate_sync
+from agent.auxiliary_client import (
+    _call_fallback_candidate_async,
+    _call_fallback_candidate_sync,
+    _fallback_entry_timeout,
+)
 from agent.context_compressor import ContextCompressor
 
 
@@ -68,6 +72,77 @@ def test_fallback_candidate_call_uses_entry_timeout():
         )
     assert resp is not None
     assert seen.get("timeout") == 240.0
+
+
+def test_fallback_candidate_timeout_is_capped_by_outer_chain_deadline():
+    seen = {}
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+            )
+
+    client = SimpleNamespace(
+        base_url="https://example.invalid/v1",
+        chat=SimpleNamespace(completions=_FakeCompletions()),
+    )
+    with _patch_task_config([{"provider": "custom", "timeout": 240}]), patch(
+        "agent.auxiliary_client.time.monotonic", return_value=70.0
+    ):
+        response = _call_fallback_candidate_sync(
+            client,
+            "deepseek-v4-flash",
+            "fallback_chain[0](custom)",
+            task="compression",
+            messages=[{"role": "user", "content": "hi"}],
+            temperature=None,
+            max_tokens=None,
+            tools=None,
+            effective_timeout=30.0,
+            effective_extra_body={},
+            reasoning_config=None,
+            chain_deadline=100.0,
+        )
+    assert response is not None
+    assert seen["timeout"] == 30.0
+
+
+@pytest.mark.asyncio
+async def test_async_fallback_uses_entry_timeout_and_outer_deadline_cap():
+    seen = {}
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+            )
+
+    client = SimpleNamespace(
+        base_url="https://example.invalid/v1",
+        chat=SimpleNamespace(completions=_FakeCompletions()),
+    )
+    with _patch_task_config([{"provider": "custom", "timeout": 240}]), patch(
+        "agent.auxiliary_client.time.monotonic", return_value=70.0
+    ):
+        response = await _call_fallback_candidate_async(
+            client,
+            "deepseek-v4-flash",
+            "fallback_chain[0](custom)",
+            task="compression",
+            messages=[{"role": "user", "content": "hi"}],
+            temperature=None,
+            max_tokens=None,
+            tools=None,
+            effective_timeout=30.0,
+            effective_extra_body={},
+            reasoning_config=None,
+            chain_deadline=100.0,
+        )
+    assert response is not None
+    assert seen["timeout"] == 30.0
 
 
 

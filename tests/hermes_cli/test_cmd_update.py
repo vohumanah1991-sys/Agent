@@ -25,9 +25,11 @@ def _make_run_side_effect(branch="main", verify_ok=True, commit_count="0"):
             rc = 0 if verify_ok else 128
             return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
 
-        # git rev-list HEAD..origin/{branch} --count
+        # The carried-commit guard asks origin/{branch}..HEAD and must see a
+        # clean local side; the update-distance query asks HEAD..origin/{branch}.
         if "rev-list" in joined:
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_count}\n", stderr="")
+            count = "0" if f"origin/{branch}..HEAD" in joined else commit_count
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{count}\n", stderr="")
 
         # Fallback: return a successful CompletedProcess with empty stdout
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -490,7 +492,8 @@ class TestCmdUpdateBranchFlag:
                 return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=err)
 
             if "rev-list" in joined:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_count}\n", stderr="")
+                count = "0" if f"origin/{target_branch}..HEAD" in joined else commit_count
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{count}\n", stderr="")
 
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 

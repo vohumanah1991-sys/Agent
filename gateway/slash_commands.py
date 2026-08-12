@@ -2052,6 +2052,18 @@ class GatewaySlashCommandsMixin:
                             if mi.max_output:
                                 lines.append(t("gateway.model.max_output_label", tokens=f"{mi.max_output:,}"))
                             lines.append(t("gateway.model.capabilities_label", capabilities=mi.format_capabilities()))
+                        # Show the effective reasoning effort (session /reasoning
+                        # override > per-model override > global) for the new model.
+                        _reasoning_rc = self._resolve_session_reasoning_config(
+                            session_key=_session_key,
+                            model=result.new_model,
+                        )
+                        if _reasoning_rc is not None:
+                            if _reasoning_rc.get("enabled") is False:
+                                _effort_display = "off"
+                            else:
+                                _effort_display = _reasoning_rc.get("effort") or "medium"
+                            lines.append(t("gateway.model.reasoning_label", effort=_effort_display))
                         if result.warning_message:
                             lines.append(t("gateway.model.warning_prefix", warning=result.warning_message))
                         if persist_global:
@@ -2378,6 +2390,19 @@ class GatewaySlashCommandsMixin:
                 if mi.max_output:
                     lines.append(t("gateway.model.max_output_label", tokens=f"{mi.max_output:,}"))
                 lines.append(t("gateway.model.capabilities_label", capabilities=mi.format_capabilities()))
+
+            # Show the effective reasoning effort (session /reasoning override
+            # > per-model override > global) for the new model.
+            _reasoning_rc = self._resolve_session_reasoning_config(
+                session_key=session_key,
+                model=result.new_model,
+            )
+            if _reasoning_rc is not None:
+                if _reasoning_rc.get("enabled") is False:
+                    _effort_display = "off"
+                else:
+                    _effort_display = _reasoning_rc.get("effort") or "medium"
+                lines.append(t("gateway.model.reasoning_label", effort=_effort_display))
 
             # Cache notice
             cache_enabled = (
@@ -5584,13 +5609,31 @@ class GatewaySlashCommandsMixin:
         return await loop.run_in_executor(None, _collect_and_upload)
 
     async def _handle_update_command(self, event: MessageEvent) -> str:
-        """Handle /update command — update Hermes Agent to the latest version.
+        """Handle /update only when gateway checkout mutation is enabled.
 
-        Spawns ``hermes update`` in a detached session (via ``setsid``) so it
-        survives the gateway restart that ``hermes update`` may trigger. Marker
-        files are written so either the current gateway process or the next one
-        can notify the user when the update finishes.
+        The default preserves the upstream slash-command behavior. Deployments
+        that require external release coordination set
+        ``updates.gateway_apply_enabled: false`` and fail closed before any
+        marker write or detached updater spawn.
         """
+        try:
+            reader = getattr(self, "_read_user_config", None)
+            config = reader() if callable(reader) else {}
+            updates = (config or {}).get("updates", {})
+            gateway_apply_enabled = (
+                bool(updates.get("gateway_apply_enabled", True))
+                if isinstance(updates, dict)
+                else True
+            )
+        except Exception:
+            gateway_apply_enabled = False
+        if not gateway_apply_enabled:
+            return (
+                "✗ Gateway /update is disabled: it cannot mutate the checkout or "
+                "restart its own lifecycle. Run the update through an external "
+                "trusted release process outside the gateway."
+            )
+
         from gateway.run import _hermes_home, _resolve_hermes_bin
         import json
         import shutil

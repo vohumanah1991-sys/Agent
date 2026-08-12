@@ -20,6 +20,8 @@ import re
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
+from hermes_cli.lifecycle_lock import lifecycle_serialized
+
 ServiceManagerKind = Literal["systemd", "launchd", "windows", "s6", "none"]
 
 # Profile name → service directory mapping. Profile names must be safe
@@ -884,6 +886,7 @@ class S6ServiceManager:
         m = re.search(r"\(pid (\d+)\)", result.stdout)
         return int(m.group(1)) if m else None
 
+    @lifecycle_serialized("s6 gateway stop")
     def stop(self, name: str) -> None:
         """Bring down a registered service (``s6-svc -d``).
 
@@ -895,8 +898,8 @@ class S6ServiceManager:
         stop`` is indistinguishable from the container/s6 SIGTERM sent on
         ``docker restart``; the latter must NOT persist ``stopped`` or
         container_boot refuses to auto-start on the next boot (#42675).
-        The marker write is best-effort — a failure only means the stop
-        is treated as signal-initiated, which is the safe fallback.
+        The signed marker is mandatory. Refuse the signal when provenance
+        cannot be persisted; an unreceipted lifecycle mutation is never safe.
 
         Raises:
             GatewayNotRegisteredError: no service directory for ``name``.
@@ -904,15 +907,14 @@ class S6ServiceManager:
         """
         pid = self._supervised_pid(name)
         if pid is not None:
-            try:
-                from gateway.status import write_planned_stop_marker
+            from gateway.status import write_planned_stop_marker
 
-                write_planned_stop_marker(pid)
-            except Exception:
-                pass
+            if not write_planned_stop_marker(pid):
+                raise RuntimeError("could not authorize gateway stop")
         self._run_svc("-d", "stop", name)
         _write_gateway_desired_state(name, "stopped")
 
+    @lifecycle_serialized("s6 gateway restart")
     def restart(self, name: str) -> None:
         """Restart a registered service (``s6-svc -t`` = SIGTERM).
 
@@ -920,6 +922,16 @@ class S6ServiceManager:
             GatewayNotRegisteredError: no service directory for ``name``.
             S6CommandError: s6-svc exited non-zero for any other reason.
         """
+        pid = self._supervised_pid(name)
+        if pid is not None:
+            from gateway.status import write_planned_stop_marker
+
+            if not write_planned_stop_marker(
+                pid,
+                action="restart",
+                actor="s6 service restart",
+            ):
+                raise RuntimeError("could not authorize gateway restart")
         self._run_svc("-t", "restart", name)
         _write_gateway_desired_state(name, "running")
 

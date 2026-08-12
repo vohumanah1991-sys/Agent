@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 
-from gateway.kanban_watchers import GatewayKanbanWatchersMixin
+from gateway.kanban_watchers import GatewayKanbanWatchersMixin, _board_automation_enabled
 
 KANBAN_METHODS = [
     "_kanban_notifier_watcher",
@@ -24,5 +24,17 @@ KANBAN_METHODS = [
 def test_mixin_defines_kanban_methods():
     for m in KANBAN_METHODS:
         assert hasattr(GatewayKanbanWatchersMixin, m), f"mixin missing {m}"
+
+
+def test_board_automation_enabled_defaults_true():
+    # Pre-existing boards (no dispatch_enabled key in board.json) must stay
+    # gateway-automation enabled — the opt-out is strictly opt-in.
+    assert _board_automation_enabled({}) is True
+    assert _board_automation_enabled({"slug": "legacy"}) is True
+
+
+def test_board_automation_enabled_honors_flag():
+    assert _board_automation_enabled({"dispatch_enabled": True}) is True
+    assert _board_automation_enabled({"dispatch_enabled": False}) is False
 
 
