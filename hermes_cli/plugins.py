@@ -1319,6 +1319,8 @@ class PluginManager:
         self._context_engine = None  # Set by a plugin via register_context_engine()
         self._plugin_commands: Dict[str, dict] = {}  # Slash commands registered by plugins
         self._discovered: bool = False
+        self._discovery_condition = threading.Condition()
+        self._discovery_owner: Optional[int] = None
         self._cli_ref = None  # Set by CLI after plugin discovery
         # Plugin skill registry: qualified name → metadata dict.
         self._plugin_skills: Dict[str, Dict[str, Any]] = {}
@@ -1343,39 +1345,67 @@ class PluginManager:
 
         When ``force`` is true, clear cached discovery state first so config
         changes or newly-added bundled backends become visible in long-lived
-        sessions without requiring a full agent restart.
+        sessions without requiring a full agent restart. Concurrent callers
+        wait for the active sweep; same-thread re-entry from ``register()`` is
+        an idempotent no-op.
         """
-        if self._discovered and not force:
-            return
-        if env_var_enabled("HERMES_SAFE_MODE"):
-            logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
-            self._discovered = True
-            return
-        if force:
-            self._plugins.clear()
-            self._hooks.clear()
-            self._middleware.clear()
-            self._plugin_tool_names.clear()
-            self._plugin_platform_names.clear()
-            self._cli_commands.clear()
-            self._plugin_commands.clear()
-            self._plugin_skills.clear()
-            self._portable_mcp_servers.clear()
-            self._aux_tasks.clear()
-            self._slack_action_handlers.clear()
-            self._context_engine = None
-        # Set the flag up front as a re-entrancy guard (a plugin's register()
-        # can transitively trigger discovery again), but reset it if the sweep
-        # raises so a failed scan is NOT cached as "discovered with an empty
-        # registry" — callers swallow the exception and would otherwise be
-        # permanently stranded on the early-return above (the "No web provider
-        # configured" class of failures).
-        self._discovered = True
+        current_thread = threading.get_ident()
+        owns_discovery = False
         try:
-            self._discover_and_load_inner()
+            with self._discovery_condition:
+                # A plugin's register() can transitively trigger discovery
+                # again. Only that owning thread may return before the sweep
+                # completes; every independent caller must observe completed
+                # registration.
+                if self._discovery_owner == current_thread:
+                    return
+                while self._discovery_owner is not None:
+                    self._discovery_condition.wait()
+                if self._discovered and not force:
+                    return
+                self._discovery_owner = current_thread
+                owns_discovery = True
+
+            if env_var_enabled("HERMES_SAFE_MODE"):
+                logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
+            else:
+                if force:
+                    self._plugins.clear()
+                    self._hooks.clear()
+                    self._middleware.clear()
+                    self._plugin_tool_names.clear()
+                    self._plugin_platform_names.clear()
+                    self._cli_commands.clear()
+                    self._plugin_commands.clear()
+                    self._plugin_skills.clear()
+                    self._portable_mcp_servers.clear()
+                    self._aux_tasks.clear()
+                    self._slack_action_handlers.clear()
+                    self._context_engine = None
+                self._discover_and_load_inner()
         except BaseException:
-            self._discovered = False
+            if owns_discovery:
+                with self._discovery_condition:
+                    self._discovered = False
+                    self._discovery_owner = None
+                    self._discovery_condition.notify_all()
             raise
+        else:
+            if owns_discovery:
+                with self._discovery_condition:
+                    self._discovered = True
+                    self._discovery_owner = None
+                    self._discovery_condition.notify_all()
+
+    def _discovery_is_in_progress(self) -> bool:
+        """Return whether a thread owns the discovery sweep."""
+        with self._discovery_condition:
+            return self._discovery_owner is not None
+
+    def _discovery_is_owned_by_current_thread(self) -> bool:
+        """Return whether this thread owns the discovery sweep."""
+        with self._discovery_condition:
+            return self._discovery_owner == threading.get_ident()
 
     def _discover_and_load_inner(self) -> None:
         """The actual discovery sweep — see :meth:`discover_and_load`."""
@@ -2262,14 +2292,21 @@ class PluginManager:
 # ---------------------------------------------------------------------------
 
 _plugin_manager: Optional[PluginManager] = None
+_plugin_manager_lock = threading.Lock()
 
 
 def get_plugin_manager() -> PluginManager:
     """Return (and lazily create) the global PluginManager singleton."""
     global _plugin_manager
-    if _plugin_manager is None:
-        _plugin_manager = PluginManager()
-    return _plugin_manager
+    manager = _plugin_manager
+    if manager is not None:
+        return manager
+    with _plugin_manager_lock:
+        manager = _plugin_manager
+        if manager is None:
+            manager = PluginManager()
+            _plugin_manager = manager
+        return manager
 
 
 def has_enabled_agent_plugin_mcp(raw_config: Mapping[str, Any]) -> bool:
@@ -2287,9 +2324,9 @@ def discover_plugins(force: bool = False) -> None:
     Default behavior is idempotent. Pass ``force=True`` to rescan plugin
     manifests and reload state in the current process.
 
-    If a background discovery started via
-    :func:`start_background_plugin_discovery` is still running, this waits
-    for it instead of racing a second scan.
+    If any discovery is already running, this waits for completed plugin
+    registration instead of racing a second scan. Tracked startup discovery
+    is joined first so its post-discovery cache persistence also completes.
     """
     _join_background_discovery()
     get_plugin_manager().discover_and_load(force=force)
@@ -2312,9 +2349,11 @@ def start_background_plugin_discovery() -> None:
     """
     global _background_discovery_thread
     manager = get_plugin_manager()
-    if manager._discovered:
+    if manager._discovered or manager._discovery_is_in_progress():
         return
     with _background_discovery_lock:
+        if manager._discovered or manager._discovery_is_in_progress():
+            return
         if _background_discovery_thread is not None and _background_discovery_thread.is_alive():
             return
 
@@ -2333,6 +2372,9 @@ def start_background_plugin_discovery() -> None:
 
 def _join_background_discovery(timeout: float = 30.0) -> None:
     """Wait for an in-flight background discovery (no-op from its own thread)."""
+    manager = _plugin_manager
+    if manager is not None and manager._discovery_is_owned_by_current_thread():
+        return
     t = _background_discovery_thread
     if t is None or not t.is_alive() or t is threading.current_thread():
         return
@@ -2382,7 +2424,7 @@ def get_plugin_toolset_keys_nowait() -> "set[str]":
     """Plugin toolset keys without blocking on in-flight discovery.
 
     When discovery already completed in this process, reads the live
-    registry. While a background discovery is still running, falls back to
+    registry. While any discovery is still running, falls back to
     the key set persisted by the previous run — callers on the startup path
     (platform toolset resolution) only use these keys to EXCLUDE plugin
     toolsets from composite expansion, so a stale set from the last launch
@@ -2391,9 +2433,11 @@ def get_plugin_toolset_keys_nowait() -> "set[str]":
     """
     manager = get_plugin_manager()
     t = _background_discovery_thread
-    if manager._discovered and (t is None or not t.is_alive()):
+    manager_in_flight = manager._discovery_is_in_progress()
+    tracked_in_flight = t is not None and t.is_alive()
+    if manager._discovered and not manager_in_flight and not tracked_in_flight:
         return {ts_key for ts_key, _, _ in get_plugin_toolsets()}
-    if t is not None and t.is_alive():
+    if manager_in_flight or tracked_in_flight:
         blob = _read_plugin_keys_cache()
         if blob is not None:
             keys = blob.get("toolset_keys")
@@ -2412,9 +2456,11 @@ def get_portable_mcp_server_names_nowait() -> "set[str]":
     """
     manager = get_plugin_manager()
     t = _background_discovery_thread
-    if manager._discovered and (t is None or not t.is_alive()):
+    manager_in_flight = manager._discovery_is_in_progress()
+    tracked_in_flight = t is not None and t.is_alive()
+    if manager._discovered and not manager_in_flight and not tracked_in_flight:
         return set(manager.get_portable_mcp_servers())
-    if t is not None and t.is_alive():
+    if manager_in_flight or tracked_in_flight:
         blob = _read_plugin_keys_cache()
         if blob is not None:
             names = blob.get("portable_mcp")
