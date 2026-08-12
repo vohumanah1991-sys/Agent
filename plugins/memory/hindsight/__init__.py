@@ -1786,7 +1786,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._prefetch_thread.start()
 
     def _build_turn_messages(self, user_content: str, assistant_content: str) -> List[Dict[str, str]]:
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
         return [
             {
                 "role": "user",
@@ -1842,6 +1842,12 @@ class HindsightMemoryProvider(MemoryProvider):
             "bank_id": self._bank_id,
             "content": content,
             "metadata": metadata or self._build_metadata(message_count=1, turn_index=self._turn_index),
+            # Ship the event date through hindsight-client's public `timestamp`
+            # field so the server does not fall back to utcnow() as the Event
+            # Date. Without it, fact extraction renders UTC wall-clock times
+            # ("03:09") that get misread as local time. astimezone() picks up
+            # the host TZ.
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         if context is not None:
             kwargs["context"] = context
