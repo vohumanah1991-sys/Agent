@@ -108,6 +108,99 @@ class TestBrowseShape:
         assert "s_newest" not in sids
 
 
+class TestSessionDbOwnership:
+    """Per-search handles must not accumulate in a long-lived gateway."""
+
+    def test_default_and_profile_handles_close_but_borrowed_handle_stays_open(
+        self, monkeypatch
+    ):
+        """Every owned handle closes on all browse returns.
+
+        ``session_search`` is also the registry handler used outside an
+        ``AIAgent``.  Those direct calls open a default ``SessionDB``; a
+        profile request then swaps it for another database.  Both are
+        per-call resources, whereas a supplied gateway handle is shared and
+        must remain usable after the tool returns.
+        """
+
+        class RecordingDB:
+            opened = []
+
+            def __init__(self, *_args, **_kwargs):
+                self.closed = 0
+                type(self).opened.append(self)
+
+            def list_sessions_rich(self, **_kwargs):
+                return []
+
+            def close(self):
+                self.closed += 1
+
+        monkeypatch.setattr("hermes_state.SessionDB", RecordingDB)
+
+        for _ in range(25):
+            assert json.loads(session_search())["success"] is True
+
+        assert len(RecordingDB.opened) == 25
+        assert all(db.closed == 1 for db in RecordingDB.opened)
+
+        profile_db = RecordingDB()
+        monkeypatch.setattr(
+            "tools.session_search_tool._resolve_profile_db",
+            lambda _profile: profile_db,
+        )
+
+        # A profile request made through the direct registry handler first
+        # opens the default DB, then replaces it. Both are owned here.
+        default_before_profile = len(RecordingDB.opened)
+        assert json.loads(session_search(profile="other"))["success"] is True
+        assert RecordingDB.opened[default_before_profile].closed == 1
+        assert profile_db.closed == 1
+
+        borrowed = RecordingDB()
+        profile_db = RecordingDB()
+        monkeypatch.setattr(
+            "tools.session_search_tool._resolve_profile_db",
+            lambda _profile: profile_db,
+        )
+        assert json.loads(session_search(db=borrowed, profile="other"))["success"] is True
+        assert borrowed.closed == 0
+        assert profile_db.closed == 1
+
+    def test_embedded_profile_resolves_before_opening_a_db(self, monkeypatch):
+        class RecordingDB:
+            def __init__(self, *_args, **_kwargs):
+                self.closed = 0
+
+            def get_session(self, _session_id):
+                return None
+
+            def close(self):
+                self.closed += 1
+
+        opened = []
+        resolved_profiles = []
+
+        def open_profile(profile):
+            resolved_profiles.append(profile)
+            db = RecordingDB()
+            opened.append(db)
+            return db
+
+        monkeypatch.setattr(
+            "tools.session_search_tool._resolve_profile_db", open_profile
+        )
+        monkeypatch.setattr(
+            "tools.session_search_tool._locate_session_db",
+            lambda _session_id: (None, None),
+        )
+
+        session_search(session_id="other/session-id")
+
+        assert resolved_profiles == ["other"]
+        assert opened[0].closed == 1
+
+
 # =========================================================================
 # Discovery shape (with query)
 # =========================================================================
