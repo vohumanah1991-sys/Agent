@@ -1197,6 +1197,55 @@ class TestGrok43StaleCacheGuard:
             assert ctx == 256_000, f"{slug} should stay 256000, got {ctx}"
 
 
+class TestGrok46Catalog:
+    """grok-4.6 is a 4.5-class model (500K + reasoning.effort).
+
+    Pre-catalog, the slug matched the generic ``grok-4`` catch-all (256K)
+    and ``grok_supports_reasoning_effort`` returned False, so the Responses
+    transport dropped ``reasoning.effort``.
+    """
+
+    def test_context_length_is_500k_not_grok4_catchall(self):
+        from agent.model_metadata import get_model_context_length
+
+        assert get_model_context_length("grok-4.6") == 500_000
+        assert get_model_context_length("grok-4.6-latest") == 500_000
+        assert get_model_context_length("x-ai/grok-4.6") == 500_000
+        assert get_model_context_length("grok-4.5") == 500_000
+        assert get_model_context_length("grok-4") == 256_000
+
+    def test_reasoning_effort_allowlisted(self):
+        from agent.model_metadata import grok_supports_reasoning_effort
+
+        assert grok_supports_reasoning_effort("grok-4.6") is True
+        assert grok_supports_reasoning_effort("grok-4.6-latest") is True
+        assert grok_supports_reasoning_effort("x-ai/grok-4.6") is True
+        assert grok_supports_reasoning_effort("grok-4.5") is True
+        assert grok_supports_reasoning_effort("grok-4") is False
+
+    def test_suggests_grok_4_6(self):
+        from agent.model_metadata import _model_name_suggests_grok_4_6
+
+        assert _model_name_suggests_grok_4_6("grok-4.6")
+        assert _model_name_suggests_grok_4_6("grok-4.6-latest")
+        assert _model_name_suggests_grok_4_6("xai/grok-4.6")
+        assert not _model_name_suggests_grok_4_6("grok-4")
+        assert not _model_name_suggests_grok_4_6("grok-4.5")
+        assert not _model_name_suggests_grok_4_6("grok-4.3")
+
+    def test_stale_grok_4_6_dropped_and_reresolves_to_500k(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        import importlib
+        import agent.model_metadata as mm
+        importlib.reload(mm)
+        base = "https://api.x.ai/v1"
+        mm.save_context_length("grok-4.6", base, 256_000)
+        ctx = mm.get_model_context_length(
+            "grok-4.6", base_url=base, api_key="", provider="xai"
+        )
+        assert ctx == 500_000
+
+
 class TestMoAContextLength:
     """MoA virtual provider resolves context from the aggregator slot, not 256K default."""
 
