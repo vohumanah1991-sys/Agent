@@ -1,9 +1,12 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { atom } from 'nanostores'
 import type * as React from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { openSession } from '@/app/open-session'
 import type { SessionInfo } from '@/hermes'
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { LOCALE_OPTIONS } from '@/i18n/languages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import type * as ChatRuntime from '@/lib/chat-runtime'
 import type * as ComposerStatusStore from '@/store/composer-status'
@@ -15,6 +18,7 @@ import type * as WindowsStore from '@/store/windows'
 import { SidebarSessionRow } from './session-row'
 
 afterEach(cleanup)
+beforeEach(() => vi.clearAllMocks())
 
 vi.mock('@/i18n', () => ({
   useI18n: () => ({
@@ -38,6 +42,7 @@ vi.mock('@/i18n', () => ({
 
 vi.mock('@/app/chat/profile-tag', () => ({ ProfileTag: () => null }))
 vi.mock('@/app/chat/session-drag', () => ({ startSessionDrag: vi.fn() }))
+vi.mock('@/app/open-session', () => ({ openSession: vi.fn() }))
 // PlatformAvatar is intentionally NOT mocked (do not reintroduce this — see
 // #67500, Gille's third pass): it's a forwardRef component that spreads its
 // props onto the rendered span, and mocking it with a stand-in that spreads
@@ -223,6 +228,104 @@ describe('SidebarSessionRow', () => {
 
     const kebab = screen.getByRole('button', { name: 'Session actions' })
     expect(tipTrigger(kebab)).toBeNull()
+  })
+
+  const gestureCases = [
+    {
+      action: 'resume',
+      dispatch: (row: HTMLElement) => fireEvent.click(row),
+      name: 'ordinary click'
+    },
+    {
+      action: 'pin',
+      dispatch: (row: HTMLElement) => fireEvent.click(row, { shiftKey: true }),
+      name: 'Shift-click'
+    },
+    {
+      action: 'tab',
+      dispatch: (row: HTMLElement) => fireEvent.click(row, { ctrlKey: true }),
+      name: 'Ctrl-click'
+    },
+    {
+      action: 'tab',
+      dispatch: (row: HTMLElement) => fireEvent.click(row, { metaKey: true }),
+      name: 'Cmd-click'
+    },
+    {
+      action: 'tab',
+      dispatch: (row: HTMLElement) => {
+        fireEvent.mouseDown(row, { button: 1 })
+        fireEvent.pointerDown(row, { button: 1 })
+        fireEvent.pointerUp(row, { button: 1 })
+      },
+      name: 'middle-button pointerdown/pointerup'
+    },
+    {
+      action: 'archive',
+      dispatch: (row: HTMLElement) => fireEvent.click(row, { ctrlKey: true, shiftKey: true }),
+      name: 'exact Ctrl+Shift-click'
+    },
+    {
+      action: 'window',
+      dispatch: (row: HTMLElement) => fireEvent.click(row, { metaKey: true, shiftKey: true }),
+      name: 'Cmd+Shift-click'
+    },
+    {
+      action: 'window',
+      dispatch: (row: HTMLElement) => fireEvent.click(row, { altKey: true, ctrlKey: true, shiftKey: true }),
+      name: 'Ctrl+Shift+Alt-click superset'
+    },
+    {
+      action: 'window',
+      dispatch: (row: HTMLElement) => fireEvent.click(row, { ctrlKey: true, metaKey: true, shiftKey: true }),
+      name: 'Ctrl+Shift+Cmd-click superset'
+    }
+  ] as const
+
+  it.each(gestureCases)('routes $name exclusively to $action', ({ action, dispatch }) => {
+    const onArchive = vi.fn()
+    const onDelete = vi.fn()
+    const onPin = vi.fn()
+    const onResume = vi.fn()
+
+    render(
+      <SidebarSessionRow
+        isPinned={false}
+        isSelected={false}
+        onArchive={onArchive}
+        onDelete={onDelete}
+        onPin={onPin}
+        onResume={onResume}
+        session={makeSession({ title: 'Gesture target' })}
+      />
+    )
+
+    dispatch(screen.getByRole('button', { name: 'Gesture target' }))
+
+    expect(onArchive).toHaveBeenCalledTimes(action === 'archive' ? 1 : 0)
+    expect(onDelete).not.toHaveBeenCalled()
+    expect(onPin).toHaveBeenCalledTimes(action === 'pin' ? 1 : 0)
+    expect(onResume).toHaveBeenCalledTimes(action === 'resume' ? 1 : 0)
+
+    if (action === 'tab' || action === 'window') {
+      expect(openSession).toHaveBeenCalledOnce()
+      expect(openSession).toHaveBeenCalledWith('s1', expect.any(Function), action)
+    } else {
+      expect(openSession).not.toHaveBeenCalled()
+    }
+  })
+
+  it('keeps archived-session settings copy gesture-neutral in every registered catalog', () => {
+    const localeIds = LOCALE_OPTIONS.map(locale => locale.id)
+
+    expect(new Set(localeIds).size).toBe(localeIds.length)
+    expect(Object.keys(TRANSLATIONS).sort()).toEqual([...localeIds].sort())
+
+    for (const id of localeIds) {
+      expect(TRANSLATIONS[id].settings.sessions.archivedIntro).not.toMatch(
+        /\b(?:ctrl|cmd|shift|click)\b|⌘|点击|點擊|クリック/iu
+      )
+    }
   })
 
   it('does not render a handoff avatar for a locally-started session', () => {
