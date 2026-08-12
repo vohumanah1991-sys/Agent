@@ -1522,9 +1522,29 @@ def _model_flow_named_custom(config, provider_info):
     saved_model = provider_info.get("model", "")
     provider_key = (provider_info.get("provider_key") or "").strip()
 
-    # Resolve key from env var if api_key not set directly
+    from hermes_cli.config import _env_ref_var_name, get_env_value
+
+    # An unresolved ``${VAR}`` / ``${env:VAR}`` config ref is a placeholder,
+    # not a credential: ``_expand_env_vars`` deliberately keeps the literal
+    # verbatim when the variable is not set, "so callers can detect them".
+    # This caller did not — the placeholder is truthy, so it was accepted as
+    # the key and sent as the bearer token, and it also shadowed the
+    # ``key_env`` fallback below. Resolve it through the same scope-aware
+    # reader instead, mirroring the ``${...}`` handling on the picker path in
+    # ``model_switch``.
+    if isinstance(api_key, str) and api_key.startswith("${") and api_key.endswith("}"):
+        ref_var = _env_ref_var_name(api_key[2:-1])
+        api_key = (get_env_value(ref_var) or "") if ref_var else ""
+
+    # Resolve key from env var if api_key not set directly. Route the read
+    # through ``get_env_value`` so it honours the per-profile secret scope:
+    # a raw ``os.environ`` read hands this profile whatever key the process
+    # environment holds — another profile's, under the multiplexed gateway —
+    # and the resolved value is then sent as the bearer token to *this*
+    # provider's ``base_url``. Matches the four sibling ``key_env`` reads in
+    # this module and the picker read in ``model_switch``.
     if not api_key and key_env:
-        api_key = os.environ.get(key_env, "")
+        api_key = get_env_value(key_env) or ""
     config_api_key = _custom_provider_api_key_config_value(provider_info, api_key)
 
     # Honor ``discover_models: false`` (default True) — when discovery is
