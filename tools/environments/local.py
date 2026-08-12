@@ -657,11 +657,11 @@ def hermes_subprocess_env(*, inherit_credentials: bool = False) -> dict[str, str
 
 
 def build_subprocess_env(
-    base: "Mapping[str, str] | None" = None,
+    base: "dict[str, str] | None" = None,
     *,
     inherit_profile_home: bool = True,
-    scrub_secrets: bool = True,
-    extra: "Mapping[str, str] | None" = None,
+    scrub_secrets: "bool | str" = True,
+    extra: "dict[str, str] | None" = None,
 ) -> dict[str, str]:
     """Single factory for building a child-process environment.
 
@@ -678,32 +678,53 @@ def build_subprocess_env(
     * ``base`` — starting environment.  ``None`` (default) snapshots
       ``os.environ``.  Pass an explicit mapping to build on a caller-prepared
       env instead.
-    * ``scrub_secrets=True`` (default) — delegate to
-      :func:`_sanitize_subprocess_env`, the long-standing owner of the scrub
-      list (provider blocklist + ``_is_hermes_internal_secret`` dynamic
-      patterns + kanban/venv-marker/session-context guards) **and** of
-      ``HERMES_HOME`` / subprocess-HOME propagation.  On this path profile
-      home propagation is inherent — ``inherit_profile_home`` is ignored
-      (always applied), exactly matching today's sanitize semantics.
-    * ``scrub_secrets=False`` — preserve the base env content byte-for-byte
-      (no key is removed).  Use for children that intentionally receive
-      secrets (git credential flows, ``bws``/``op`` secret CLIs) or where
-      scrubbing could change behavior.  The site is still a win: it becomes
-      grep-able and future-fixable.
-    * ``inherit_profile_home`` — on the non-scrub path, when True, bridge the
-      context-local Hermes home override into ``HERMES_HOME`` and apply the
-      subprocess HOME contract (``hermes_constants.apply_subprocess_home_env``).
-      Pass False to keep the inherited env untouched (exact legacy
-      ``os.environ.copy()`` behavior).
-    * ``extra`` — applied **last** on the non-scrub path so explicit caller
-      overrides (e.g. a session-scoped ``HERMES_HOME``) always win.  On the
-      scrub path it is forwarded as ``_sanitize_subprocess_env``'s
+    * ``scrub_secrets`` — three levels:
+      - ``"provider"`` — strip only AI provider/tool credentials (Tier 1
+        always-strip keys + Tier 2 ``_HERMES_PROVIDER_ENV_BLOCKLIST`` +
+        Hermes-internal dynamic secrets) but preserve everything else —
+        SSH keys, GPG, DBUS, locale, and any other shell env a user-
+        configured secret helper may need.  Profile home propagation is
+        NOT applied (``inherit_profile_home`` is ignored) so the helper
+        sees exactly the user's original shell HOME.
+      - ``True`` (default) — delegate to :func:`_sanitize_subprocess_env`,
+        the long-standing owner of the full scrub list.  On this path
+        profile home propagation is inherent — ``inherit_profile_home``
+        is ignored (always applied), exactly matching today's sanitize
+        semantics.
+      - ``False`` — preserve the base env content byte-for-byte (no key
+        is removed).  Use for children that intentionally receive secrets
+        (git credential flows) or where scrubbing could change behavior.
+    * ``inherit_profile_home`` — on the non-scrub path (``False`` or
+      ``"provider"``), when True, bridge the context-local Hermes home
+      override into ``HERMES_HOME`` and apply the subprocess HOME
+      contract (``hermes_constants.apply_subprocess_home_env``).
+      Pass False to keep the inherited env untouched.
+    * ``extra`` — applied **last** on the non-scrub/provider path so
+      explicit caller overrides always win.  On the scrub (``True``)
+      path it is forwarded as ``_sanitize_subprocess_env``'s
       ``extra_env`` (same force-prefix / blocklist handling as today).
     """
+    if scrub_secrets == "provider":
+        env = dict(base) if base is not None else os.environ.copy()
+        for key in _ALWAYS_STRIP_KEYS:
+            env.pop(key, None)
+        for key in list(env):
+            if key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX):
+                env.pop(key, None)
+            elif _is_hermes_internal_secret(key):
+                env.pop(key, None)
+        for key in _HERMES_PROVIDER_ENV_BLOCKLIST:
+            env.pop(key, None)
+        env.setdefault("PYTHONUTF8", "1")
+        if inherit_profile_home:
+            _inject_context_hermes_home(env)
+            from hermes_constants import apply_subprocess_home_env
+            apply_subprocess_home_env(env)
+        if extra:
+            env.update(extra)
+        return env
+
     if scrub_secrets:
-        # _sanitize_subprocess_env already performs HERMES_HOME override
-        # bridging + apply_subprocess_home_env unconditionally; delegating
-        # wholesale keeps one owner and zero drift.
         return _sanitize_subprocess_env(
             dict(base) if base is not None else os.environ.copy(),
             dict(extra) if extra else None,
