@@ -167,10 +167,8 @@ def upsert_incident(
         if (
             existing is not None
             and str(existing["material_hash"] or "") != material_hash
-            and (
-                existing["state"] == "acknowledged"
-                or existing["delivery_state"] == "sent"
-            )
+            and existing["state"] != "acknowledged"
+            and existing["delivery_state"] == "sent"
         ):
             conn.execute(
                 "UPDATE kanban_board_incidents SET state = 'resolved', resolved_at = ? "
@@ -493,7 +491,9 @@ def scan_board_incidents(
             conn,
             condition=condition,
             stable_key=stable_key,
-            material_key=json.dumps(decoded, sort_keys=True),
+            material_key=(
+                None if count > 1 else json.dumps(decoded, sort_keys=True)
+            ),
             summary=summary,
             task_id=lead["task_id"] if count == 1 else None,
             run_id=lead["run_id"] if count == 1 else None,
