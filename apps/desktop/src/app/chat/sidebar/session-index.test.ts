@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { SessionInfo } from '@/types/hermes'
 
-import { buildSessionByAnyId } from './session-index'
+import { buildSessionByAnyId, filterByProfile } from './session-index'
 
 const row = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
   ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
@@ -44,5 +44,18 @@ describe('buildSessionByAnyId', () => {
     const index = buildSessionByAnyId([row('root')], [], [row('tip', { _lineage_root_id: 'root' })])
 
     expect(index.get('root')?.id).toBe('root')
+  })
+})
+
+describe('filterByProfile', () => {
+  const sessions = [row('default'), row('sabby', { profile: 'sabby' }), row('tabby', { profile: 'tabby' })]
+
+  it('keeps only the selected profile, including untagged default rows', () => {
+    expect(filterByProfile(sessions, 'default', false).map(session => session.id)).toEqual(['default'])
+    expect(filterByProfile(sessions, 'sabby', false).map(session => session.id)).toEqual(['sabby'])
+  })
+
+  it('preserves the complete cache only in explicit all-profiles mode', () => {
+    expect(filterByProfile(sessions, 'sabby', true)).toBe(sessions)
   })
 })

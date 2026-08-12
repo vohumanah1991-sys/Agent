@@ -159,7 +159,7 @@ import {
 } from './projects'
 import { WorktreeDialog } from './projects/worktree-dialog'
 import { SidebarBlankState, SidebarPinnedEmptyState, SidebarSessionSkeletons } from './section-states'
-import { buildSessionByAnyId } from './session-index'
+import { buildSessionByAnyId, filterByProfile } from './session-index'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
 import { CONTEXT_SPLIT_KIT, SplitSubmenu } from './split-submenu'
 
@@ -442,6 +442,20 @@ export function ChatSidebar({
     return showAllProfiles ? pool : pool.filter(s => normalizeProfileKey(s.profile) === profileScope)
   }, [sessions, archivedSessions, showArchived, showAllProfiles, profileScope])
 
+  // Cron and messaging arrive as cross-profile caches so background sections
+  // stay warm, but every rendered surface must answer to the same profile
+  // scope as Recents — otherwise a concrete profile shows another profile's
+  // Telegram threads and cron sessions in Pinned and the platform sections.
+  const visibleCronSessions = useMemo(
+    () => filterByProfile(cronSessions, profileScope, showAllProfiles),
+    [cronSessions, profileScope, showAllProfiles]
+  )
+
+  const visibleMessagingSessions = useMemo(
+    () => filterByProfile(messagingSessions, profileScope, showAllProfiles),
+    [messagingSessions, profileScope, showAllProfiles]
+  )
+
   // One predicate for the status/project filters, so the flat list and the
   // project lanes narrow by the same rule. A project lane holds rows the loaded
   // page may not, so it has to be answerable per session rather than by
@@ -496,8 +510,8 @@ export function ChatSidebar({
   // Index sessions by every id a pin might be stored under — recents, cron,
   // AND messaging, since all three can be pinned (see session-index.ts).
   const sessionByAnyId = useMemo(
-    () => buildSessionByAnyId(visibleSessions, cronSessions, messagingSessions),
-    [visibleSessions, cronSessions, messagingSessions]
+    () => buildSessionByAnyId(visibleSessions, visibleCronSessions, visibleMessagingSessions),
+    [visibleSessions, visibleCronSessions, visibleMessagingSessions]
   )
 
   const pinnedSessions = useMemo(() => {
@@ -557,10 +571,19 @@ export function ChatSidebar({
 
   // Full-text search across *all* sessions (not just the loaded page) so 699
   // sessions stay findable. Debounced; loaded sessions are matched instantly
-  // client-side and merged ahead of the server hits.
+  // client-side and merged ahead of the server hits. Server hits are scoped to
+  // the current profile scope: a concrete profile searches only its own
+  // state.db, and All Profiles searches everything.
+  const searchScope = showAllProfiles ? ALL_PROFILES : profileScope
+
+  // A profile switch must not briefly render the previous profile's FTS hits
+  // while this scoped request is pending (or if it fails).
+  const [serverMatchesScope, setServerMatchesScope] = useState('')
+
   useEffect(() => {
     if (!trimmedQuery) {
       setServerMatches([])
+      setServerMatchesScope('')
       setSearchPending(false)
 
       return
@@ -568,13 +591,16 @@ export function ChatSidebar({
 
     let cancelled = false
 
+    setServerMatches([])
+    setServerMatchesScope(searchScope)
     setSearchPending(true)
 
     const id = window.setTimeout(() => {
-      void searchSessions(trimmedQuery)
+      void searchSessions(trimmedQuery, showAllProfiles ? undefined : profileScope)
         .then(res => {
           if (!cancelled) {
             setServerMatches(res.results)
+            setServerMatchesScope(searchScope)
           }
         })
         .catch(() => undefined)
@@ -589,7 +615,7 @@ export function ChatSidebar({
       cancelled = true
       window.clearTimeout(id)
     }
-  }, [trimmedQuery])
+  }, [trimmedQuery, searchScope, showAllProfiles, profileScope])
 
   const searchResults = useMemo(() => {
     if (!trimmedQuery) {
@@ -604,7 +630,9 @@ export function ChatSidebar({
       }
     }
 
-    for (const match of serverMatches) {
+    const matchesForCurrentScope = serverMatchesScope === searchScope ? serverMatches : []
+
+    for (const match of matchesForCurrentScope) {
       if (out.has(match.session_id)) {
         continue
       }
@@ -614,7 +642,7 @@ export function ChatSidebar({
     }
 
     return [...out.values()]
-  }, [trimmedQuery, sortedSessions, serverMatches, sessionByAnyId])
+  }, [trimmedQuery, sortedSessions, serverMatches, serverMatchesScope, searchScope, sessionByAnyId])
 
   const unpinnedAgentSessions = useMemo(
     () => sortedSessions.filter(s => !isPinnedSession(s)),
@@ -1133,7 +1161,7 @@ export function ChatSidebar({
   // within a platform by recency. Per-platform totals (when a "load more" has
   // resolved them) drive the count + whether more remain on disk.
   const messagingGroups = useMemo<MessagingSection[]>(() => {
-    if (!messagingSessions.length) {
+    if (!visibleMessagingSessions.length) {
       return []
     }
 
@@ -1143,7 +1171,7 @@ export function ChatSidebar({
     // promises rows that will never appear.
     const pinnedBySource = new Map<string, number>()
 
-    for (const session of messagingSessions) {
+    for (const session of visibleMessagingSessions) {
       const sourceId = normalizeSessionSource(session.source)
 
       if (!sourceId) {
@@ -1180,7 +1208,7 @@ export function ChatSidebar({
         }
       })
       .sort((a, b) => sessionTime(b.sessions[0]) - sessionTime(a.sessions[0]))
-  }, [messagingSessions, messagingPlatformTotals, messagingTruncated, isPinnedSession])
+  }, [visibleMessagingSessions, messagingPlatformTotals, messagingTruncated, isPinnedSession])
 
   // Grouping by profile: one collapsible group per profile, color on the header
   // (not on every row). Default profile floats to the top, the rest alpha.
