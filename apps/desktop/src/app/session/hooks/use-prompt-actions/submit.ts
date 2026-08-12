@@ -58,6 +58,7 @@ interface SubmitPromptDeps {
   getRoutedStoredSessionId: () => null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
+  getSelectionGeneration: () => number
   requestGateway: GatewayRequest
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
   selectedStoredSessionIdRef: MutableRefObject<string | null>
@@ -103,6 +104,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
     getRouteToken,
+    getSelectionGeneration,
     requestGateway,
     resumeStoredSession,
     selectedStoredSessionIdRef,
@@ -258,6 +260,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         : (selectedStoredSessionId ?? routedStoredSessionId)
 
       let startingRouteToken = getRouteToken()
+      let startingSelectionGeneration = getSelectionGeneration()
 
       // Reason string (or null) for why the session context genuinely drifted
       // under this in-flight submit. sessionContextDrift ignores the churn a
@@ -271,21 +274,23 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // pipeline's own re-home) is never counted as drift.
       const sessionDriftReason = (): string | null =>
         targetStartedInCurrentView
-          ? sessionContextDrift({
-              startRouteToken: startingRouteToken,
-              nowRouteToken: getRouteToken(),
-              startSelectedStoredId: startingStoredSessionId,
-              nowSelectedStoredId: selectedStoredSessionIdRef.current,
-              submitTargetStoredId: startingStoredSessionId,
-              composerScope: options?.composerScope,
-              // The composer keys drafts/attachments on the durable lineage
-              // root (survives auto-compression tip rotation), while
-              // startingStoredSessionId is the live tip — resolve the target
-              // into the same lineage-root domain before comparing, or every
-              // submit into a session that has ever compressed would
-              // false-positive-abort.
-              submitTargetComposerScope: resolveComposerSessionKey(startingStoredSessionId, $sessions.get())
-            })
+          ? getSelectionGeneration() !== startingSelectionGeneration
+            ? 'selection generation changed'
+            : sessionContextDrift({
+                startRouteToken: startingRouteToken,
+                nowRouteToken: getRouteToken(),
+                startSelectedStoredId: startingStoredSessionId,
+                nowSelectedStoredId: selectedStoredSessionIdRef.current,
+                submitTargetStoredId: startingStoredSessionId,
+                composerScope: options?.composerScope,
+                // The composer keys drafts/attachments on the durable lineage
+                // root (survives auto-compression tip rotation), while
+                // startingStoredSessionId is the live tip — resolve the target
+                // into the same lineage-root domain before comparing, or every
+                // submit into a session that has ever compressed would
+                // false-positive-abort.
+                submitTargetComposerScope: resolveComposerSessionKey(startingStoredSessionId, $sessions.get())
+              })
           : null
 
       const targetIsCurrentView = (): boolean => targetStartedInCurrentView && !sessionDriftReason()
@@ -502,6 +507,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             sessionId = resumed.session_id
 
             if (targetIsCurrentView()) {
+              setActiveSessionId(sessionId)
               activeSessionIdRef.current = sessionId
             }
           }
@@ -581,6 +587,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // pipeline; the closures (seedOptimistic et al) see the new value.
         startingStoredSessionId = selectedStoredSessionIdRef.current
         startingRouteToken = getRouteToken()
+        startingSelectionGeneration = getSelectionGeneration()
 
         seedOptimistic(sessionId)
       }
@@ -642,20 +649,38 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         try {
           const recoverStoredSessionId = targetStoredSessionId ?? selectedStoredSessionIdRef.current
 
-          await withSessionNotFoundResume(
-            sessionId,
+          const { sessionId: usedSessionId } = await withSessionNotFoundResume(
+            liveSessionId,
             recoverStoredSessionId,
             liveId =>
-              withSessionBusyRetry(() =>
-                requestGateway('prompt.submit', submitParams(liveId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
-              ),
+              withSessionBusyRetry(() => {
+                const drift = sessionDriftReason()
+
+                if (drift) {
+                  throw new SessionRecoveryAborted(drift, liveId)
+                }
+
+                return requestGateway('prompt.submit', submitParams(liveId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+              }),
             {
               requestGateway,
               driftReason: sessionDriftReason,
               onRecovered: recoveredId => {
+                // Rebind before the retry: if that retry fails, outer cleanup
+                // must clear the recovered runtime rather than the stale id.
+                const staleSessionId = sessionId
+                sessionId = recoveredId
+
                 if (targetIsCurrentView()) {
                   activeSessionIdRef.current = recoveredId
                   setActiveSessionId(recoveredId)
+                }
+
+                // Move the optimistic turn to the recovered runtime before the
+                // retry so later stream/error cleanup cannot strand duplicates.
+                if (staleSessionId !== recoveredId) {
+                  seedOptimistic(recoveredId)
+                  dropOptimistic(staleSessionId)
                 }
               }
             },
@@ -664,6 +689,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // instead of erroring out and losing the session binding.
             { alsoTimeout: true }
           )
+          // From this point onward the recovered runtime owns all success/error
+          // cleanup. A failed retry must not strand busy state or attach its
+          // error to the stale runtime session.
+
+          sessionId = usedSessionId
         } catch (firstErr) {
           if (firstErr instanceof SessionRecoveryAborted) {
             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })
@@ -688,6 +718,13 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         return true
       } catch (err) {
+        // A failure can arrive after a recovered submit was dispatched and the
+        // user selected another conversation. Clean the abandoned optimistic
+        // turn in its own cache without touching the new foreground session.
+        if (sessionDriftReason()) {
+          return abortForSessionSwitch(sessionId)
+        }
+
         releaseBusy()
 
         // A queued drain that raced a not-yet-settled turn gets a transient
@@ -742,6 +779,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       getRoutedStoredSessionId,
       getRuntimeIdForStoredSession,
       getRouteToken,
+      getSelectionGeneration,
       requestGateway,
       resumeStoredSession,
       scope,

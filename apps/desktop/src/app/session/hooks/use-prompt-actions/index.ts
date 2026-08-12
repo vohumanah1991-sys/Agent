@@ -223,6 +223,7 @@ interface PromptActionsOptions {
   getRoutedStoredSessionId: () => null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
+  getSelectionGeneration: () => number
   handleSkinCommand: (arg: string) => string
   openMemoryGraph: () => void
   refreshSessions: () => Promise<void>
@@ -254,6 +255,7 @@ export function usePromptActions({
   getRoutedStoredSessionId,
   getRuntimeIdForStoredSession,
   getRouteToken,
+  getSelectionGeneration,
   handleSkinCommand,
   openMemoryGraph,
   refreshSessions,
@@ -474,6 +476,7 @@ export function usePromptActions({
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
     getRouteToken,
+    getSelectionGeneration,
     requestGateway,
     resumeStoredSession,
     selectedStoredSessionIdRef,
@@ -628,6 +631,16 @@ export function usePromptActions({
     // The ref is updated via useEffect on every activeSessionId change, so it
     // always reflects the current session — same pattern submitText uses.
     const sessionId = activeSessionIdRef.current
+    let expectedRuntimeSessionId = sessionId
+    const startingStoredSessionId = selectedStoredSessionIdRef.current
+    const startingRouteToken = getRouteToken()
+    const startingSelectionGeneration = getSelectionGeneration()
+
+    const stopContextDrifted = () =>
+      activeSessionIdRef.current !== expectedRuntimeSessionId ||
+      selectedStoredSessionIdRef.current !== startingStoredSessionId ||
+      getRouteToken() !== startingRouteToken ||
+      getSelectionGeneration() !== startingSelectionGeneration
 
     const releaseBusy = () => {
       setMutableRef(busyRef, false)
@@ -675,22 +688,40 @@ export function usePromptActions({
     try {
       await withSessionNotFoundResume(
         sessionId,
-        selectedStoredSessionIdRef.current,
+        startingStoredSessionId,
         liveId => requestGateway('session.interrupt', { session_id: liveId }),
         {
           requestGateway,
+          driftReason: () => (stopContextDrifted() ? 'interrupt context changed' : null),
           onRecovered: recoveredId => {
+            expectedRuntimeSessionId = recoveredId
             activeSessionIdRef.current = recoveredId
             setActiveSessionId(recoveredId)
           }
         }
       )
-      releaseBusy()
+
+      if (!stopContextDrifted()) {
+        releaseBusy()
+      }
     } catch (err) {
+      if (stopContextDrifted()) {
+        return
+      }
+
       releaseBusy()
       notifyError(err, copy.stopFailed)
     }
-  }, [activeSessionIdRef, busyRef, copy.stopFailed, requestGateway, selectedStoredSessionIdRef, updateSessionState])
+  }, [
+    activeSessionIdRef,
+    busyRef,
+    copy.stopFailed,
+    getRouteToken,
+    getSelectionGeneration,
+    requestGateway,
+    selectedStoredSessionIdRef,
+    updateSessionState
+  ])
 
   // The desktop steering action is an immediate correction: the core cancels
   // model generation and rebuilds the live turn with displayed reasoning and
@@ -707,6 +738,15 @@ export function usePromptActions({
       if (!text || !sessionId) {
         return false
       }
+
+      const invocationStoredSessionId = selectedStoredSessionIdRef.current
+      const invocationRouteToken = getRouteToken()
+      const invocationSelectionGeneration = getSelectionGeneration()
+
+      const redirectContextDrifted = (): boolean =>
+        selectedStoredSessionIdRef.current !== invocationStoredSessionId ||
+        getRouteToken() !== invocationRouteToken ||
+        getSelectionGeneration() !== invocationSelectionGeneration
 
       // Accepted whether the live turn was redirected in place or queued for
       // the next turn (the build window, before the agent is wired) — either
@@ -766,8 +806,9 @@ export function usePromptActions({
         // A stale runtime id after reconnect 404s ("session not found"): the
         // shared resolver resumes the stored session and retries once, so a
         // correction right after a reconnect isn't lost to the race.
-        const { result } = await withSessionNotFoundResume(sessionId, selectedStoredSessionIdRef.current, send, {
+        const { result } = await withSessionNotFoundResume(sessionId, invocationStoredSessionId, send, {
           requestGateway,
+          driftReason: () => (redirectContextDrifted() ? 'redirect context changed' : null),
           onRecovered: recoveredId => {
             activeSessionIdRef.current = recoveredId
             setActiveSessionId(recoveredId)
@@ -781,7 +822,15 @@ export function usePromptActions({
 
       return false
     },
-    [activeSessionIdRef, appendSessionTextMessage, requestGateway, selectedStoredSessionIdRef, updateSessionState]
+    [
+      activeSessionIdRef,
+      appendSessionTextMessage,
+      getRouteToken,
+      getSelectionGeneration,
+      requestGateway,
+      selectedStoredSessionIdRef,
+      updateSessionState
+    ]
   )
 
   const reloadFromMessage = useCallback(
