@@ -126,6 +126,9 @@ def get_incident(conn: Any, incident_id: str) -> Optional[BoardIncident]:
     return _row(row) if row is not None else None
 
 
+INCIDENT_COOLDOWN_SECONDS = 86400  # 24h: at most one page per board+condition per day
+
+
 def upsert_incident(
     conn: Any,
     *,
@@ -184,6 +187,26 @@ def upsert_incident(
                 (ts, summary, encoded, material_hash, run_id, existing["incident_id"]),
             )
             return get_incident(conn, existing["incident_id"])  # type: ignore[return-value]
+        # Alert-flood cooldown: same fingerprint already delivered within the
+        # cooldown window -> refresh the ledger but do NOT spawn a new
+        # generation, so recurring conditions cannot re-page repeatedly
+        # (resolve/reopen cycles from reconcile_incidents become silent).
+        recent = conn.execute(
+            "SELECT incident_id, delivery_state, delivered_at FROM "
+            "kanban_board_incidents WHERE fingerprint = ? "
+            "ORDER BY generation DESC LIMIT 1",
+            (fingerprint,),
+        ).fetchone()
+        if recent is not None and str(recent["delivery_state"]) == "sent":
+            delivered_ts = int(recent["delivered_at"] or 0)
+            if ts - delivered_ts < INCIDENT_COOLDOWN_SECONDS:
+                conn.execute(
+                    "UPDATE kanban_board_incidents SET last_seen = ?, "
+                    "occurrences = occurrences + 1, summary = ?, evidence = ? "
+                    "WHERE incident_id = ?",
+                    (ts, summary, encoded, recent["incident_id"]),
+                )
+                return get_incident(conn, recent["incident_id"])  # type: ignore[return-value]
         previous = conn.execute(
             "SELECT COALESCE(MAX(generation), 0) FROM kanban_board_incidents "
             "WHERE fingerprint = ?",
