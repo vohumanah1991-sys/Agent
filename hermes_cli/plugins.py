@@ -1352,6 +1352,14 @@ class PluginManager:
             self._discovered = True
             return
         if force:
+            # Remove concrete and deferred platform registrations before
+            # clearing ownership metadata. Otherwise disabled plugins (or a
+            # profile switch in a long-lived process) leak their parser or
+            # send handler into the next discovery pass.
+            from gateway.platform_registry import platform_registry
+
+            for platform_name in tuple(self._plugin_platform_names):
+                platform_registry.unregister(platform_name)
             self._plugins.clear()
             self._hooks.clear()
             self._middleware.clear()
