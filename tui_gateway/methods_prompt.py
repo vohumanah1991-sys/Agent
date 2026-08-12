@@ -181,7 +181,7 @@ def _(rid, params: dict) -> dict:
                 ordinal = int(truncate_user_ordinal)
             except (TypeError, ValueError):
                 return _err(rid, 4004, "truncate_before_user_ordinal must be an integer")
-            history = session.get("history", [])
+            history = list(session.get("history", []))
             # An ordinal alone is not consent. A client that carries a leftover
             # ordinal into an ORDINARY submit sends a request that is
             # indistinguishable, field by field, from a real rewind — same
@@ -207,18 +207,49 @@ def _(rid, params: dict) -> dict:
                     "an ordinary prompt.submit must not drop session history "
                     "(update your Hermes client if a rewind was intended)",
                 )
+            if ordinal < 0:
+                return _err(rid, 4018, "target user message is no longer in session history")
+            # session["history"] is only refreshed on resume (session.resume) —
+            # it does not track writes made by other clients sharing this same
+            # session_key (e.g. the REST gateway used by a web UI). Re-read the
+            # current segment from the DB before truncating so replace_messages
+            # does not operate on a stale in-memory snapshot.
+            #
+            # The Desktop ordinal is based on the full displayed lineage, while
+            # session["history"] and the model context contain only the current
+            # segment. Subtract the immutable ancestor display prefix instead of
+            # loading ancestors into `history`: persisting those rows into the
+            # tip would duplicate compressed history on every later resume.
+            db = _get_db()
+            prefix_user_count = sum(
+                1
+                for message in session.get("display_history_prefix", [])
+                if message.get("role") == "user" and not message.get("display_kind")
+            )
+            segment_ordinal = ordinal - prefix_user_count
+            expected_history = list(history)
+            if db is not None and session.get("session_key"):
+                try:
+                    raw_history, _display_history = db.get_resume_conversations(
+                        session["session_key"]
+                    )
+                    expected_history = list(raw_history)
+                    history = sanitize_replay_history(raw_history)
+                except Exception as exc:
+                    # This path immediately performs a destructive transcript
+                    # replacement. If the authoritative read fails, do not fall
+                    # back to the stale snapshot and risk overwriting newer rows.
+                    return _err(rid, 5000, f"failed to load current session history: {exc}")
             user_indices = [
                 i for i, m in enumerate(history)
                 if m.get("role") == "user" and not m.get("display_kind")
             ]
-            # Reject out-of-range ordinals on BOTH ends. A negative value would
-            # otherwise sail past the upper-bound check and hit Python's negative
-            # indexing below (user_indices[-1] -> the LAST user turn), silently
-            # truncating history to everything before it and persisting that loss
-            # via replace_messages — an unrecoverable overwrite of the session DB.
-            if ordinal < 0 or ordinal >= len(user_indices):
+            # An ordinal that points into the display-only ancestor prefix is
+            # not editable from this continuation segment. Reject it on the same
+            # stale-target path as an ordinal beyond the current segment.
+            if segment_ordinal < 0 or segment_ordinal >= len(user_indices):
                 return _err(rid, 4018, "target user message is no longer in session history")
-            truncated = history[: user_indices[ordinal]]
+            truncated = history[: user_indices[segment_ordinal]]
             # Second gate, on top of confirm_truncate: ordinal 0 resolves to
             # history[:0] == [] and replace_messages() DELETEs every durable
             # row. A confirmed rewind that happens to erase the whole
@@ -263,25 +294,14 @@ def _(rid, params: dict) -> dict:
             # Fail closed: refuse the turn and leave memory/DB unchanged.
             if (db := _get_db()) is not None:
                 try:
-                    # active_only=True: replace only the live (active=1) rows.
-                    # In-place compaction (#38763) keeps the pre-compaction
-                    # transcript as active=0/compacted=1 rows under this same
-                    # session key; a bare replace_messages() would DELETE that
-                    # durable archive on every edit/regenerate — the same bug
-                    # class #80216 fixed for /retry. On an uncompacted session
-                    # all rows are active=1, so this is behaviorally identical
-                    # to the full replace.
-                    # archive_dropped: a rewind overwrites turns the user may
-                    # not have meant to drop, and this write is the last step
-                    # before they are gone — three reported incidents ended
-                    # here with nothing to restore from (#70516, #80763,
-                    # #82756). Soft-archiving keeps them on disk (active=0) and
-                    # in the FTS index, so a mis-aimed cut is recoverable
-                    # instead of terminal. The live transcript is unchanged.
-                    db.replace_messages(
+                    # Compare and rewrite inside one transaction so a writer
+                    # cannot append between the refresh and truncation. Soft-
+                    # archive the replaced active rows so a mis-aimed rewind
+                    # remains recoverable without touching compacted history.
+                    replaced = db.replace_active_messages_if_unchanged(
                         session["session_key"],
+                        expected_history,
                         truncated,
-                        active_only=True,
                         archive_dropped=True,
                     )
                 except Exception as exc:
@@ -298,6 +318,12 @@ def _(rid, params: dict) -> dict:
                         rid,
                         5008,
                         f"failed to persist history truncation: {exc}",
+                    )
+                if not replaced:
+                    return _err(
+                        rid,
+                        4091,
+                        "session history changed while editing; reload and retry",
                     )
             session["history"] = truncated
             session["history_version"] = int(session.get("history_version", 0)) + 1
