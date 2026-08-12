@@ -461,12 +461,26 @@ def get_board(
         # preview here — the full text is available via /tasks/:id.
         summary_map = kanban_db.latest_summaries(conn, [t.id for t in tasks])
 
+        # Batch-resolve project names once for the whole board. Tasks carry
+        # ``project_id``; the UI shows the resolved display name on each card.
+        # Safe lookup: unknown/missing projects yield None (never raise here —
+        # a board render must not 400 because a project was deleted).
+        project_names: dict[str, Optional[str]] = {}
+        try:
+            from hermes_cli import projects_db as pdb
+            with pdb.connect_closing() as pconn:
+                for proj in pdb.list_projects(pconn, include_archived=True):
+                    project_names[proj.id] = proj.name
+        except Exception:
+            project_names = {}
+
         for t in tasks:
             full = summary_map.get(t.id)
             preview = (
                 full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None
             )
             d = _task_dict(t, latest_summary=preview)
+            d["project_name"] = project_names.get(t.project_id) if t.project_id else None
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
