@@ -1478,6 +1478,91 @@ class TestDeliverResultLiveAdapterUnconfirmed:
         standalone_send.assert_awaited_once()
 
 
+class TestDeliverResultPhotonDeadTarget:
+    """cron's live-adapter delivery calls DeliveryRouter._deliver_to_platform()
+    directly (needed for its own DM-topic/thread routing — see the comment
+    above that call site) instead of DeliveryRouter.deliver(), which is the
+    only place dead-target lookup/mark_dead() previously happened. A Photon
+    target_not_allowed failure (a shared/free-tier line permanently rejecting
+    a new outbound target) was therefore never recorded by cron, so every
+    tick re-sent — and re-failed — against the same dead target forever.
+
+    This pins the scheduler-level fix: _deliver_result now consults/updates
+    its own DeadTargetRegistry instance around both the live-adapter and
+    standalone paths, so a second tick against a newly-dead target invokes
+    neither.
+    """
+
+    def _run(self, tmp_path, monkeypatch):
+        from gateway.config import Platform
+        from concurrent.futures import Future
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        message = (
+            "Photon sidecar /send returned 403 (target_not_allowed, "
+            "retryable=False): shared/free-tier Photon lines cannot initiate "
+            "outbound sends to new targets — upgrade to a dedicated line or "
+            "use another delivery channel"
+        )
+        adapter = AsyncMock()
+        adapter.send.return_value = {"success": False, "error": message}
+
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        pconfig.extra = {}
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform("photon"): pconfig}
+
+        loop = MagicMock()
+        loop.is_running.return_value = True
+
+        def fake_run_coro(coro, _loop):
+            future = Future()
+            try:
+                import asyncio as _asyncio
+                future.set_result(_asyncio.run(coro))
+            except BaseException as exc:  # noqa: BLE001
+                future.set_exception(exc)
+            return future
+
+        job = {"id": "photon-job", "deliver": "photon:900"}
+        standalone_send = AsyncMock(return_value={"success": False, "error": message})
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
+             patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro), \
+             patch("tools.send_message_tool._send_to_platform", new=standalone_send):
+            result1 = _deliver_result(
+                job, "hi", adapters={Platform("photon"): adapter}, loop=loop,
+            )
+            result2 = _deliver_result(
+                job, "hi again", adapters={Platform("photon"): adapter}, loop=loop,
+            )
+        return result1, result2, adapter, standalone_send
+
+    def test_second_tick_skips_dead_photon_target(self, tmp_path, monkeypatch):
+        result1, result2, adapter, standalone_send = self._run(tmp_path, monkeypatch)
+
+        # First tick: live adapter invoked, fails, target gets marked dead
+        # (also falls through to the standalone fallback, which fails too).
+        assert adapter.send.call_count == 1
+        assert result1 is not None and "900" in result1
+
+        # Second tick: short-circuited before either the live adapter or the
+        # standalone fallback is invoked again — the bug this test pins.
+        assert adapter.send.call_count == 1, (
+            "second cron tick re-invoked the live adapter against a target "
+            "already confirmed unreachable"
+        )
+        assert standalone_send.await_count <= 1, (
+            "second cron tick re-invoked the standalone fallback against a "
+            "target already confirmed unreachable"
+        )
+        assert result2 is not None
+        assert "previously confirmed unreachable" in result2
+
+
 class TestDeliverOriginUnresolvableIsLocal:
     """Regression for #43014.
 

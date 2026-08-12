@@ -1688,6 +1688,8 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
 
     from tools.send_message_tool import _send_to_platform
     from gateway.config import load_gateway_config, Platform
+    from gateway.dead_targets import DeadTargetRegistry
+    from gateway.delivery import _classify_dead_from_error_text
 
     # Optionally wrap the content with a header/footer so the user knows this
     # is a cron delivery.  Wrapping is on by default; set cron.wrap_response: false
@@ -1826,6 +1828,26 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         )
         delivered = False
         target_errors = []
+
+        # Skip a target already confirmed unreachable (deleted group,
+        # blocked/kicked bot, deactivated user) instead of wasting a send
+        # against flood control on every tick — both the live-adapter and
+        # standalone paths below ultimately hit the same external platform
+        # API. DeadTargetRegistry is disk-backed (gateway/dead_targets.py),
+        # so a fresh instance here still sees marks a prior tick wrote.
+        dead_targets = DeadTargetRegistry()
+        if (
+            platform != Platform.LOCAL
+            and chat_id
+            and dead_targets.is_dead(platform.value, str(chat_id))
+        ):
+            msg = (
+                f"delivery to {platform_name}:{chat_id} skipped — target "
+                "previously confirmed unreachable (send to it again to clear)"
+            )
+            logger.info("Job '%s': %s", job["id"], msg)
+            delivery_errors.append(msg)
+            continue
 
         # Continuable cron surface (D1/D2/D6): resolve the delivery surface for
         # this platform generically from its config ``extra``. Default "thread"
@@ -2176,6 +2198,10 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 if adapter_ok:
                     logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
                     delivered = True
+                    if platform != Platform.LOCAL and chat_id:
+                        # Self-healing: a later successful send clears a stale
+                        # dead flag (e.g. the bot was re-added to the group).
+                        dead_targets.clear(platform.value, str(chat_id))
                     # Seed the thread session only now that delivery into it
                     # succeeded (deferred from thread-open above).
                     if opened_thread_id and not thread_seeded:
@@ -2205,6 +2231,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 err_msg = f"live adapter delivery to {platform_name}:{chat_id} failed: {e}"
                 if not any(err_msg in err for err in target_errors):
                     target_errors.append(err_msg)
+                if platform != Platform.LOCAL and chat_id:
+                    dead_kind = _classify_dead_from_error_text(str(e))
+                    if dead_kind:
+                        dead_targets.mark_dead(
+                            platform.value, str(chat_id),
+                            reason=f"{dead_kind}: {str(e)[:120]}",
+                        )
                 if transport is not None and transport.is_relay:
                     logger.warning("Job '%s': %s", job["id"], err_msg)
                 else:
@@ -2283,12 +2316,26 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     logger.error("Job '%s': %s", job["id"], msg, exc_info=True)
                     target_errors.extend([msg])
                     delivery_errors.extend(target_errors)
+                    if platform != Platform.LOCAL and chat_id:
+                        dead_kind = _classify_dead_from_error_text(str(e))
+                        if dead_kind:
+                            dead_targets.mark_dead(
+                                platform.value, str(chat_id),
+                                reason=f"{dead_kind}: {str(e)[:120]}",
+                            )
                     continue
             except Exception as e:
                 msg = f"delivery to {platform_name}:{chat_id} failed: {e}"
                 logger.error("Job '%s': %s", job["id"], msg, exc_info=True)
                 target_errors.extend([msg])
                 delivery_errors.extend(target_errors)
+                if platform != Platform.LOCAL and chat_id:
+                    dead_kind = _classify_dead_from_error_text(str(e))
+                    if dead_kind:
+                        dead_targets.mark_dead(
+                            platform.value, str(chat_id),
+                            reason=f"{dead_kind}: {str(e)[:120]}",
+                        )
                 continue
 
             if result and result.get("error"):
@@ -2300,8 +2347,17 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 logger.error("Job '%s': %s", job["id"], msg)
                 target_errors.extend([msg])
                 delivery_errors.extend(target_errors)
+                if platform != Platform.LOCAL and chat_id:
+                    dead_kind = _classify_dead_from_error_text(str(result.get("error")))
+                    if dead_kind:
+                        dead_targets.mark_dead(
+                            platform.value, str(chat_id),
+                            reason=f"{dead_kind}: {str(result.get('error'))[:120]}",
+                        )
                 continue
 
+            if platform != Platform.LOCAL and chat_id:
+                dead_targets.clear(platform.value, str(chat_id))
             logger.info("Job '%s': delivered to %s:%s", job["id"], platform_name, chat_id)
             _maybe_mirror_cron_delivery(
                 job, platform_name, chat_id, mirror_text,
