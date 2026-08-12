@@ -539,7 +539,7 @@ export function useMessageStream({
     (
       sessionId: string,
       text: string,
-      { responsePreviewed, suppressFeedback }: { responsePreviewed?: boolean; suppressFeedback?: boolean } = {}
+      { responsePreviewed, suppressFeedback, failure }: { responsePreviewed?: boolean; suppressFeedback?: boolean; failure?: { error: string; partial: boolean } } = {}
     ) => {
       let shouldHydrate = false
 
