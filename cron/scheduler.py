@@ -334,6 +334,8 @@ def _is_cron_silence_response(text: str) -> bool:
 _parallel_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _parallel_pool_max_workers: Optional[int] = None
 _running_job_ids: set = set()
+_running_job_futures: dict[str, concurrent.futures.Future] = {}
+_running_manual_job_ids: set = set()
 _running_lock = threading.Lock()
 
 # Job IDs the gateway shutdown path force-killed the tool subprocess of
@@ -365,7 +367,46 @@ def get_running_job_ids() -> "frozenset[str]":
         return frozenset(_running_job_ids)
 
 
-def try_register_running_job(job_id: str) -> bool:
+def _running_guard_orphan_reason_locked(job_id: str) -> Optional[str]:
+    """Return why ``job_id``'s running guard is provably stale, if it is.
+
+    Caller must hold ``_running_lock``. The running set and future registry are
+    both in-memory structures owned by this scheduler process. If a job ID is in
+    the set but has no tracked executor future, or its tracked future is already
+    done/cancelled, no live worker in this process can still be responsible for
+    releasing that guard. Clearing it lets the next tick recover instead of
+    logging "already running — skipping" forever after fd-exhaustion or other
+    pre-cleanup bookkeeping failures (MAX-1354).
+    """
+    if job_id in _running_manual_job_ids:
+        return None
+    future = _running_job_futures.get(job_id)
+    if future is None:
+        return "no tracked executor future"
+    if future.cancelled():
+        return "tracked executor future was cancelled"
+    if future.done():
+        return "tracked executor future is already done"
+    return None
+
+
+def _release_running_guard_locked(job_id: str) -> None:
+    """Drop in-memory running bookkeeping for ``job_id``.
+
+    Caller must hold ``_running_lock``.
+    """
+    _running_job_ids.discard(job_id)
+    _running_job_futures.pop(job_id, None)
+    _running_manual_job_ids.discard(job_id)
+
+
+def try_register_running_job(
+    job_id: str,
+    job_name: Optional[str] = None,
+    *,
+    recover_orphaned: bool = False,
+    manual: bool = False,
+) -> bool:
     """Atomically add ``job_id`` to the in-flight running set.
 
     Returns False (without registering) when the job is already mid-run —
@@ -376,22 +417,39 @@ def try_register_running_job(job_id: str) -> bool:
     after which a manual ``cronjob(action='run')`` would claim successfully
     and run the same job concurrently (idea from #53395 by @izumi0uu).
 
-    Registration also makes the run visible to ``get_running_job_ids`` (the
-    gateway shutdown drain, #60432) and ``mark_running_jobs_interrupted``.
-    Callers MUST pair a successful registration with
-    ``release_running_job`` in a ``finally`` block.
+    The ticker passes ``recover_orphaned=True`` so it can self-heal stale
+    scheduler-owned guards whose executor future is absent/done after
+    fd-exhaustion or pre-cleanup bookkeeping failures (MAX-1354). Manual runs
+    pass ``manual=True`` because they legitimately hold the shared guard
+    without an executor future while ``run_one_job`` executes synchronously.
     """
+    display_name = job_name or job_id
     with _running_lock:
         if job_id in _running_job_ids:
-            return False
+            orphan_reason = (
+                _running_guard_orphan_reason_locked(job_id)
+                if recover_orphaned
+                else None
+            )
+            if orphan_reason:
+                logger.warning(
+                    "Job '%s' had stale running guard (%s) — clearing before dispatch",
+                    display_name,
+                    orphan_reason,
+                )
+                _release_running_guard_locked(job_id)
+            else:
+                return False
         _running_job_ids.add(job_id)
+        if manual:
+            _running_manual_job_ids.add(job_id)
         return True
 
 
 def release_running_job(job_id: str) -> None:
     """Remove ``job_id`` from the in-flight running set (idempotent)."""
     with _running_lock:
-        _running_job_ids.discard(job_id)
+        _release_running_guard_locked(job_id)
 
 
 def mark_running_jobs_interrupted(reason: str) -> list:
@@ -645,6 +703,8 @@ def _shutdown_parallel_pool() -> None:
     if _sequential_pool is not None:
         _sequential_pool.shutdown(wait=True, cancel_futures=False)
         _sequential_pool = None
+    with _running_lock:
+        _running_job_futures.clear()
 
 
 atexit.register(_shutdown_parallel_pool)
@@ -5056,12 +5116,32 @@ def tick(
                     job.get("name", job_id),
                 )
                 return None
-            if not try_register_running_job(job_id):
+            if not try_register_running_job(
+                job_id,
+                job.get("name", job_id),
+                recover_orphaned=True,
+            ):
                 logger.info("Job '%s' already running — skipping", job.get("name", job_id))
                 return None
             # Record the attempt before executor dispatch. Recovery classifies
             # abandoned records as unknown; it never automatically retries them.
-            execution = create_execution(job_id, source="builtin")
+            # If the profile-local execution ledger itself cannot be opened
+            # (for example EMFILE while the gateway is fd-exhausted), there is
+            # no worker future yet whose finally block could release the
+            # in-memory guard. Release it here or every future tick for this job
+            # will become a stale "already running — skipping" no-op until the
+            # gateway process restarts (MAX-1354).
+            try:
+                execution = create_execution(job_id, source="builtin")
+            except Exception as claim_err:
+                with _running_lock:
+                    _release_running_guard_locked(job_id)
+                logger.error(
+                    "Job '%s' not dispatched — failed to create execution claim: %s",
+                    job.get("name", job_id),
+                    claim_err,
+                )
+                return None
             dispatched_job = dict(job, execution_id=execution["id"])
             _ctx = contextvars.copy_context()
 
@@ -5072,7 +5152,15 @@ def tick(
                     release_running_job(j["id"])
 
             try:
-                return pool.submit(_run_and_release)
+                future = pool.submit(_run_and_release)
+                with _running_lock:
+                    # Extremely fast test jobs can complete before submit()
+                    # returns. In that case the finally block has already
+                    # released the guard, so do not reintroduce a stale future
+                    # entry after the fact.
+                    if job_id in _running_job_ids:
+                        _running_job_futures[job_id] = future
+                return future
             except Exception as submit_err:
                 release_running_job(job_id)
                 finish_execution(

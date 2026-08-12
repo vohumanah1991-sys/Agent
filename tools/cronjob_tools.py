@@ -670,7 +670,7 @@ def _run_claimed_job(
         # running set — the same guard _submit_with_guard uses — which also
         # makes this run visible to the gateway shutdown drain
         # (get_running_job_ids, #60432) and mark_running_jobs_interrupted.
-        if not try_register_running_job(job_id):
+        if not try_register_running_job(job_id, manual=True):
             return {
                 "claimed": True,
                 "success": False,

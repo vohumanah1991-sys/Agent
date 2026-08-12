@@ -209,6 +209,7 @@ class LSPService:
         enabled = bool(lsp_cfg.get("enabled", True))
         wait_mode = lsp_cfg.get("wait_mode", "document")
         wait_timeout = float(lsp_cfg.get("wait_timeout", DIAGNOSTICS_DOCUMENT_WAIT))
+        idle_timeout = float(lsp_cfg.get("idle_timeout", DEFAULT_IDLE_TIMEOUT))
         install_strategy = lsp_cfg.get("install_strategy", "auto")
         try:
             idle_timeout = float(lsp_cfg.get("idle_timeout", DEFAULT_IDLE_TIMEOUT))
@@ -413,6 +414,23 @@ class LSPService:
             eventlog.log_clean(server_id, file_path)
         return diags
 
+    def reap_idle_clients(self) -> int:
+        """Synchronously reap LSP clients that exceeded ``idle_timeout``.
+
+        This is primarily a long-lived gateway safety valve: the process-wide
+        service may touch many unrelated git workspaces over days of tool use,
+        and language servers keep pipes and helper children open until their
+        client is shut down.  Reaping is best-effort and never raises to the
+        caller.
+        """
+        if not self._enabled:
+            return 0
+        try:
+            return int(self._loop.run(self._reap_idle_clients_async(), timeout=10.0) or 0)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("LSP idle reap failed: %s", e)
+            return 0
+
     def _mark_broken_for_file(self, file_path: str, exc: BaseException) -> None:
         """Mark the (server_id, workspace_root) pair as broken so subsequent
         edits skip it instantly instead of re-paying timeout cost.
@@ -551,6 +569,7 @@ class LSPService:
             return None  # exclude marker hit, server gated off
 
         key = (srv.server_id, per_server_root)
+        await self._reap_idle_clients_async()
         if key in self._broken:
             return None
         with self._state_lock:
@@ -645,26 +664,41 @@ class LSPService:
                 # unbounded-accumulation leak this loop exists to fix.
                 logger.debug("LSP idle reaper sweep error: %s", e)
 
-    async def _reap_idle_once(self) -> None:
-        cutoff = time.time() - self._idle_timeout
+    async def _reap_idle_clients_async(self, now: Optional[float] = None) -> int:
+        """Shutdown and forget clients idle longer than ``idle_timeout``.
+
+        The background reaper calls this through ``_reap_idle_once``.  The
+        synchronous ``reap_idle_clients`` safety valve and the next
+        ``_get_or_spawn`` call also use it as a cheap checkpoint so stale
+        clients can be cleared without waiting for the next loop interval.
+        """
+        if not self._enabled:
+            return 0
+        now = time.time() if now is None else now
+        cutoff = now - max(0.0, float(self._idle_timeout))
+        idle: List[Tuple[Tuple[str, str], LSPClient]] = []
         with self._state_lock:
-            idle_keys = [
-                key
-                for key in self._clients
-                if self._last_used.get(key, 0) < cutoff
-            ]
-            clients = [self._clients.pop(key) for key in idle_keys]
-            for key in idle_keys:
-                self._last_used.pop(key, None)
-        if clients:
-            eventlog.log_reaped(
-                [(c.server_id, c.workspace_root) for c in clients],
-                self._idle_timeout,
-            )
-            await asyncio.gather(
-                *(client.shutdown() for client in clients),
-                return_exceptions=True,
-            )
+            for key, client in list(self._clients.items()):
+                last_used = self._last_used.get(key, now)
+                if not client.is_running or last_used <= cutoff:
+                    removed = self._clients.pop(key, None)
+                    self._last_used.pop(key, None)
+                    if removed is not None:
+                        idle.append((key, removed))
+        if not idle:
+            return 0
+        eventlog.log_reaped(
+            [(client.server_id, client.workspace_root) for _key, client in idle],
+            self._idle_timeout,
+        )
+        await asyncio.gather(
+            *(client.shutdown() for _key, client in idle),
+            return_exceptions=True,
+        )
+        return len(idle)
+
+    async def _reap_idle_once(self) -> None:
+        await self._reap_idle_clients_async()
 
     async def _shutdown_async(self) -> None:
         reaper = self._idle_reaper_task
@@ -704,6 +738,7 @@ class LSPService:
             "wait_mode": self._wait_mode,
             "wait_timeout": self._wait_timeout,
             "install_strategy": self._install_strategy,
+            "idle_timeout": self._idle_timeout,
             "clients": clients,
             "broken": broken,
             "disabled_servers": sorted(self._disabled_servers),

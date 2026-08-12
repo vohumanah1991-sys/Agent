@@ -55,6 +55,8 @@ class TestRunningJobGuard:
         sched._parallel_pool = None
         sched._parallel_pool_max_workers = None
         sched._running_job_ids.clear()
+        sched._running_job_futures.clear()
+        sched._running_manual_job_ids.clear()
 
         job = {
             "id": "guard-job",
@@ -66,8 +68,9 @@ class TestRunningJobGuard:
             "deliver": "local",
         }
 
-        # Simulate the job already running.
+        # Simulate the job already running with a live scheduler-owned future.
         sched._running_job_ids.add("guard-job")
+        sched._running_job_futures["guard-job"] = concurrent.futures.Future()
 
         dispatched = []
         monkeypatch.setattr(sched, "get_due_jobs", lambda: [job])
@@ -95,6 +98,8 @@ class TestSyncMode:
         sched._parallel_pool = None
         sched._parallel_pool_max_workers = None
         sched._running_job_ids.clear()
+        sched._running_job_futures.clear()
+        sched._running_manual_job_ids.clear()
 
         jobs = [
             {"id": f"job-{i}", "name": f"Job {i}", "prompt": "test",
@@ -132,6 +137,8 @@ class TestSequentialPool:
         sched._parallel_pool_max_workers = None
         sched._sequential_pool = None
         sched._running_job_ids.clear()
+        sched._running_job_futures.clear()
+        sched._running_manual_job_ids.clear()
 
         job = {
             "id": "slow-workdir",
@@ -194,6 +201,8 @@ class TestTickBatchAdvance:
         sched._parallel_pool = None
         sched._parallel_pool_max_workers = None
         sched._running_job_ids.clear()
+        sched._running_job_futures.clear()
+        sched._running_manual_job_ids.clear()
 
         jobs = [
             {"id": f"job-{i}", "name": f"Job {i}", "prompt": "test",
