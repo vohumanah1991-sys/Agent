@@ -1,8 +1,10 @@
 """Tests for MCP stability fixes — event loop handler, PID tracking, shutdown robustness."""
 
 import asyncio
+import json
 import os
 import signal
+import time
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -708,3 +710,584 @@ class TestMCPLoopDrainOnStop:
             "Timed out waiting for MCP loop drain" in record.getMessage()
             for record in caplog.records
         )
+
+
+# ---------------------------------------------------------------------------
+# Fix 4: stdio subprocess death fail-fast for in-flight tool calls (#81995)
+# ---------------------------------------------------------------------------
+#
+# When the MCP supervisor restarts a stdio server while a tool call is in
+# flight, the SDK's read stream EOFs but ``call_tool`` can sit waiting on the
+# read queue until ``tool_timeout`` (default 300s) elapses. The watchdog in
+# ``_watch_stdio_subprocess`` polls the tracked stdio subprocess PIDs and
+# cancels the in-flight call with ``MCPStdioSubprocessDeadError`` so the
+# caller falls through to the supervisor-reconnect path immediately.
+
+
+class TestStdioSubprocessDeadFailFast:
+    """In-flight MCP stdio tool calls fail-fast when the subprocess dies."""
+
+    def _reset_stdio_pids(self):
+        from tools.mcp_tool import _stdio_pids, _lock
+        with _lock:
+            _stdio_pids.clear()
+
+    def test_stdio_subprocess_dead_returns_none_when_untracked(self):
+        """No tracked PIDs → unknown (do not fail-fast on this signal)."""
+        from tools.mcp_tool import _stdio_subprocess_dead
+        self._reset_stdio_pids()
+        assert _stdio_subprocess_dead("nonexistent-server") is None
+
+    def test_stdio_subprocess_dead_returns_false_when_alive(self):
+        """Tracked PID alive → False (keep waiting on the call_tool)."""
+        from tools.mcp_tool import (
+            _stdio_pids, _lock, _stdio_subprocess_dead,
+        )
+        self._reset_stdio_pids()
+        # Use this process's PID — guaranteed alive for the test's duration.
+        own_pid = os.getpid()
+        with _lock:
+            _stdio_pids[own_pid] = "alive-server"
+        try:
+            assert _stdio_subprocess_dead("alive-server") is False
+        finally:
+            with _lock:
+                _stdio_pids.pop(own_pid, None)
+
+    def test_stdio_subprocess_dead_returns_true_when_all_exited(self):
+        """All tracked PIDs exited → True (fail-fast the in-flight call)."""
+        from tools.mcp_tool import (
+            _stdio_pids, _lock, _stdio_subprocess_dead,
+        )
+        self._reset_stdio_pids()
+        # PIDs that no longer exist — _pid_exists returns False for them.
+        fake_dead_pids = [999999991, 999999992, 999999993]
+        with _lock:
+            for pid in fake_dead_pids:
+                _stdio_pids[pid] = "dead-server"
+        try:
+            assert _stdio_subprocess_dead("dead-server") is True
+        finally:
+            with _lock:
+                for pid in fake_dead_pids:
+                    _stdio_pids.pop(pid, None)
+
+    def test_stdio_subprocess_dead_mixed_pids(self):
+        """Tracked PIDs split alive/dead → False (subprocess still alive)."""
+        from tools.mcp_tool import (
+            _stdio_pids, _lock, _stdio_subprocess_dead,
+        )
+        self._reset_stdio_pids()
+        own_pid = os.getpid()
+        fake_dead_pid = 999999994
+        with _lock:
+            _stdio_pids[own_pid] = "mixed-server"
+            _stdio_pids[fake_dead_pid] = "mixed-server"
+        try:
+            assert _stdio_subprocess_dead("mixed-server") is False
+        finally:
+            with _lock:
+                _stdio_pids.pop(own_pid, None)
+                _stdio_pids.pop(fake_dead_pid, None)
+
+    def test_watch_stdio_subprocess_cancels_call_on_death(self):
+        """Watchdog cancels the in-flight call_tool when the subprocess dies."""
+        import asyncio
+        from tools.mcp_tool import (
+            _stdio_pids, _lock, _watch_stdio_subprocess,
+            MCPStdioSubprocessDeadError,
+            _STDIO_FAILFAST_POLL_INTERVAL_S,
+        )
+
+        self._reset_stdio_pids()
+        # Seed a tracked PID that has already exited → fails-fast on the
+        # first poll (no waiting on a real subprocess).
+        fake_dead_pid = 999999995
+        with _lock:
+            _stdio_pids[fake_dead_pid] = "watch-server"
+
+        # call_task that simulates the SDK's hanging call_tool. Awaiting
+        # the cancelled future surfaces ``asyncio.CancelledError``; the
+        # watchdog raises the fail-fast error before the call can return.
+        cancelled = asyncio.Event()
+
+        async def _hangs_forever():
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        async def _run():
+            call_task = asyncio.ensure_future(_hangs_forever())
+            watchdog_task = asyncio.ensure_future(
+                _watch_stdio_subprocess("watch-server", call_task)
+            )
+            try:
+                with pytest.raises(MCPStdioSubprocessDeadError):
+                    await watchdog_task
+            finally:
+                if not call_task.done():
+                    call_task.cancel()
+                assert cancelled.is_set(), (
+                    "watchdog did not cancel the in-flight call_tool future"
+                )
+
+        try:
+            asyncio.run(_run())
+        finally:
+            with _lock:
+                _stdio_pids.pop(fake_dead_pid, None)
+
+    def test_watch_stdio_subprocess_exits_cleanly_on_call_success(self):
+        """Watchdog exits when call_tool completes before subprocess dies."""
+        import asyncio
+        from tools.mcp_tool import (
+            _stdio_pids, _lock, _watch_stdio_subprocess,
+            _STDIO_FAILFAST_POLL_INTERVAL_S,
+        )
+
+        self._reset_stdio_pids()
+        # Track this process — alive for the whole test.
+        own_pid = os.getpid()
+        with _lock:
+            _stdio_pids[own_pid] = "healthy-server"
+
+        async def _quick_call():
+            await asyncio.sleep(0.01)
+            return "ok"
+
+        async def _run():
+            call_task = asyncio.ensure_future(_quick_call())
+            watchdog_task = asyncio.ensure_future(
+                _watch_stdio_subprocess("healthy-server", call_task)
+            )
+            try:
+                result = await call_task
+                assert result == "ok"
+                # Watchdog should notice call_task is done and return on
+                # the next poll cycle. Give it up to 3 poll intervals.
+                await asyncio.wait_for(
+                    watchdog_task,
+                    timeout=_STDIO_FAILFAST_POLL_INTERVAL_S * 5 + 1.0,
+                )
+            finally:
+                if not watchdog_task.done():
+                    watchdog_task.cancel()
+                    try:
+                        await watchdog_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+        try:
+            asyncio.run(_run())
+        finally:
+            with _lock:
+                _stdio_pids.pop(own_pid, None)
+
+    def test_watch_stdio_subprocess_noop_for_untracked_server(self):
+        """Watchdog sleeps until cancelled when no PIDs are tracked.
+
+        HTTP transports have no tracked stdio PIDs; ``_stdio_subprocess_dead``
+        returns ``None`` and the watchdog must not fire a false-positive
+        fail-fast on them — just sleep until the call finishes (#81995).
+        """
+        import asyncio
+        from tools.mcp_tool import (
+            _stdio_pids, _lock, _watch_stdio_subprocess,
+        )
+
+        self._reset_stdio_pids()
+
+        async def _quick_call():
+            await asyncio.sleep(0.05)
+            return "ok"
+
+        async def _run():
+            call_task = asyncio.ensure_future(_quick_call())
+            watchdog_task = asyncio.ensure_future(
+                _watch_stdio_subprocess("http-server-no-pids", call_task)
+            )
+            try:
+                result = await call_task
+                assert result == "ok"
+                # Watchdog never observed a dead subprocess; cancel it
+                # explicitly and confirm no exception leaked.
+                if not watchdog_task.done():
+                    watchdog_task.cancel()
+                    try:
+                        await watchdog_task
+                    except asyncio.CancelledError:
+                        pass
+            finally:
+                if not call_task.done():
+                    call_task.cancel()
+
+        asyncio.run(_run())
+
+    def test_watchdog_cancel_reaches_retry_handler(self):
+        """Watchdog-triggered CancelledError is remapped so the retry chain runs.
+
+        The watchdog in ``_watch_stdio_subprocess`` cancels the in-flight
+        ``call_tool`` future, which surfaces as ``asyncio.CancelledError`` at
+        ``await call_task`` in ``_call()``. CancelledError is a BaseException,
+        so the sync handler's ``except Exception`` never saw it and
+        ``_handle_subprocess_dead_and_retry`` was unreachable dead code.
+        ``_call()`` must remap the watchdog-driven cancellation to
+        ``MCPStdioSubprocessDeadError`` so the reconnect-and-retry path
+        actually executes (#81995).
+        """
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import tools.mcp_tool as mcp_mod
+
+        server_name = "retry-chain-srv"
+        with mcp_mod._lock:
+            mcp_mod._servers.clear()
+            mcp_mod._server_connecting.clear()
+            mcp_mod._stdio_pids.clear()
+            mcp_mod._watchdog_fired_servers.clear()
+            mcp_mod._server_error_counts.clear()
+            mcp_mod._server_breaker_opened_at.clear()
+            mcp_mod._server_trust_levels.clear()
+
+        # Fake server: session.call_tool hangs on the FIRST call (until the
+        # watchdog cancels it) and succeeds on the retry.
+        srv = MagicMock()
+        srv._rpc_lock = asyncio.Lock()
+        srv._reconnect_event = asyncio.Event()
+        srv._reconnect_event.set()
+
+        def _fake_call_tool(*args, **kwargs):
+            if _fake_call_tool.calls == 0:
+                _fake_call_tool.calls += 1
+                return asyncio.sleep(60)  # hangs until cancelled
+            _fake_call_tool.calls += 1
+            ok = SimpleNamespace(
+                isError=False,
+                structuredContent=None,
+                content=[SimpleNamespace(type="text", text="recovered")],
+            )
+            return asyncio.sleep(0.001, result=ok)
+
+        _fake_call_tool.calls = 0
+        srv.session.call_tool = MagicMock(side_effect=_fake_call_tool)
+
+        dead_pid = 999999994
+        with mcp_mod._lock:
+            mcp_mod._servers[server_name] = srv
+            mcp_mod._stdio_pids[dead_pid] = server_name
+
+        try:
+            mcp_mod._ensure_mcp_loop()
+            handler = mcp_mod._make_tool_handler(server_name, "do-thing", 5.0)
+            with patch.object(
+                mcp_mod, "_signal_reconnect_and_wait", return_value=True,
+            ) as mock_reconnect:
+                result = handler({"arg": 1})
+
+            # The retry path ran: reconnect signalled once, the call was
+            # retried on the fresh session, and the retried result surfaced.
+            assert result == '{"result": "recovered"}'
+            assert mock_reconnect.call_count == 1
+            assert mock_reconnect.call_args[0][0] == server_name
+            assert _fake_call_tool.calls == 2
+            # The remap flag was consumed, not left dangling.
+            with mcp_mod._lock:
+                assert server_name not in mcp_mod._watchdog_fired_servers
+        finally:
+            with mcp_mod._lock:
+                mcp_mod._servers.clear()
+                mcp_mod._server_connecting.clear()
+                mcp_mod._stdio_pids.clear()
+                mcp_mod._watchdog_fired_servers.clear()
+                mcp_mod._server_error_counts.clear()
+                mcp_mod._server_breaker_opened_at.clear()
+                mcp_mod._server_trust_levels.clear()
+            mcp_mod._stop_mcp_loop()
+
+    def test_non_watchdog_cancellation_not_remapped(self):
+        """A genuine CancelledError is not remapped to a subprocess-dead retry.
+
+        User interrupts and loop teardown cancel the call for reasons
+        unrelated to the stdio subprocess. Those must NOT trigger the
+        watchdog's reconnect-and-retry chain (``_watchdog_fired_servers``
+        stays empty), and the call must fall through to the generic error
+        path instead of retrying against a healthy server (#81995).
+        """
+        import asyncio
+        from unittest.mock import MagicMock
+        import tools.mcp_tool as mcp_mod
+
+        server_name = "retry-chain-cancel-srv"
+        with mcp_mod._lock:
+            mcp_mod._servers.clear()
+            mcp_mod._server_connecting.clear()
+            mcp_mod._stdio_pids.clear()
+            mcp_mod._watchdog_fired_servers.clear()
+            mcp_mod._server_error_counts.clear()
+            mcp_mod._server_breaker_opened_at.clear()
+            mcp_mod._server_trust_levels.clear()
+
+        srv = MagicMock()
+        srv._rpc_lock = asyncio.Lock()
+        srv.session.call_tool = MagicMock(
+            side_effect=asyncio.CancelledError("user interrupt")
+        )
+        with mcp_mod._lock:
+            mcp_mod._servers[server_name] = srv
+
+        try:
+            mcp_mod._ensure_mcp_loop()
+            handler = mcp_mod._make_tool_handler(server_name, "do-thing", 5.0)
+            with patch.object(
+                mcp_mod, "_signal_reconnect_and_wait", return_value=True,
+            ) as mock_reconnect:
+                result = handler({"arg": 1})
+
+            # Generic error path — no reconnect/retry was attempted for a
+            # cancellation that the watchdog did not originate.
+            assert mock_reconnect.call_count == 0
+            parsed = json.loads(result)
+            assert "error" in parsed
+            with mcp_mod._lock:
+                assert server_name not in mcp_mod._watchdog_fired_servers
+        finally:
+            with mcp_mod._lock:
+                mcp_mod._servers.clear()
+                mcp_mod._server_connecting.clear()
+                mcp_mod._stdio_pids.clear()
+                mcp_mod._watchdog_fired_servers.clear()
+                mcp_mod._server_error_counts.clear()
+                mcp_mod._server_breaker_opened_at.clear()
+                mcp_mod._server_trust_levels.clear()
+            mcp_mod._stop_mcp_loop()
+
+    def test_transport_teardown_cancels_in_flight_call_into_retry(self):
+        """Transport teardown cancels the in-flight call and retry runs.
+
+        Triage scenario for #81995: the stdio subprocess is ALIVE but
+        stalled, so the PID-poll watchdog's ``_stdio_subprocess_dead``
+        never turns True (a live PID is tracked) and the fail-fast never
+        fires. The transport-teardown path
+        (``_cancel_in_flight_calls_for_server`` — ``_run_stdio``'s
+        finally / ``shutdown``) must cancel the pending ``call_tool``
+        future instead. ``_call`` remaps the surfaced CancelledError via
+        ``_call_dead_servers`` to ``MCPStdioSubprocessDeadError`` so the
+        handler's reconnect-and-retry chain runs (the supervisor respawns
+        a fresh session) instead of waiting out ``tool_timeout``.
+        """
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import tools.mcp_tool as mcp_mod
+
+        server_name = "teardown-retry-srv"
+        with mcp_mod._lock:
+            mcp_mod._servers.clear()
+            mcp_mod._server_connecting.clear()
+            mcp_mod._stdio_pids.clear()
+            mcp_mod._watchdog_fired_servers.clear()
+            mcp_mod._call_dead_servers.clear()
+            mcp_mod._in_flight_call_tasks.clear()
+            mcp_mod._server_error_counts.clear()
+            mcp_mod._server_breaker_opened_at.clear()
+            mcp_mod._server_trust_levels.clear()
+
+        # First call_tool hangs forever (the stalled subprocess never
+        # answers); the teardown cancels it. Retry succeeds.
+        srv = MagicMock()
+        srv._rpc_lock = asyncio.Lock()
+        srv._reconnect_event = asyncio.Event()
+        srv._reconnect_event.set()
+
+        def _fake_call_tool(*args, **kwargs):
+            if _fake_call_tool.calls == 0:
+                _fake_call_tool.calls += 1
+                return asyncio.sleep(60)  # hangs until cancelled
+            _fake_call_tool.calls += 1
+            ok = SimpleNamespace(
+                isError=False,
+                structuredContent=None,
+                content=[SimpleNamespace(type="text", text="recovered")],
+            )
+            return asyncio.sleep(0.001, result=ok)
+
+        _fake_call_tool.calls = 0
+        srv.session.call_tool = MagicMock(side_effect=_fake_call_tool)
+        with mcp_mod._lock:
+            mcp_mod._servers[server_name] = srv
+
+        try:
+            mcp_mod._ensure_mcp_loop()
+
+            async def _simulate_teardown():
+                # The supervisor decided the session is dead and tore the
+                # transport down — the stalled subprocess is still alive,
+                # so NO PID is removed here (that is the triage scenario).
+                # Wait until the call registered its in-flight future so
+                # the cancellation is deterministic. Runs on the MCP loop
+                # itself, as the real teardown path does (task.cancel()
+                # must not be called cross-thread).
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    with mcp_mod._lock:
+                        if server_name in mcp_mod._in_flight_call_tasks:
+                            break
+                    await asyncio.sleep(0.01)
+                mcp_mod._cancel_in_flight_calls_for_server(server_name)
+
+            teardown_fut = asyncio.run_coroutine_threadsafe(
+                _simulate_teardown(), mcp_mod._mcp_loop
+            )
+
+            async def _run_call_with_teardown():
+                call_task = asyncio.ensure_future(
+                    asyncio.to_thread(mcp_mod._make_tool_handler(
+                        server_name, "do-thing", 5.0
+                    ), {"arg": 1})
+                )
+                try:
+                    result = await call_task
+                    return result
+                finally:
+                    if not call_task.done():
+                        call_task.cancel()
+
+            def _fake_reconnect(*args, **kwargs):
+                # The supervisor respawned the transport; the fresh
+                # session's initialize (_mark_lifecycle_started) clears
+                # the teardown mark before the session readies.
+                with mcp_mod._lock:
+                    mcp_mod._call_dead_servers.discard(server_name)
+                return True
+
+            with patch.object(
+                mcp_mod, "_signal_reconnect_and_wait",
+                side_effect=_fake_reconnect,
+            ) as mock_reconnect:
+                result = asyncio.run(_run_call_with_teardown())
+                # The teardown coroutine returns right after cancelling,
+                # well before the retry chain completes — surface any
+                # error it raised.
+                teardown_fut.result(timeout=5)
+
+            # The teardown cancellation was remapped, the reconnect was
+            # signalled once, and the retry surfaced the recovered result.
+            assert result == '{"result": "recovered"}'
+            assert mock_reconnect.call_count == 1
+            assert mock_reconnect.call_args[0][0] == server_name
+            assert _fake_call_tool.calls == 2
+            # The teardown mark was consumed by the respawn, not dangling.
+            with mcp_mod._lock:
+                assert server_name not in mcp_mod._call_dead_servers
+                assert server_name not in mcp_mod._watchdog_fired_servers
+                assert server_name not in mcp_mod._in_flight_call_tasks
+        finally:
+            with mcp_mod._lock:
+                mcp_mod._servers.clear()
+                mcp_mod._server_connecting.clear()
+                mcp_mod._stdio_pids.clear()
+                mcp_mod._watchdog_fired_servers.clear()
+                mcp_mod._call_dead_servers.clear()
+                mcp_mod._in_flight_call_tasks.clear()
+                mcp_mod._server_error_counts.clear()
+                mcp_mod._server_breaker_opened_at.clear()
+                mcp_mod._server_trust_levels.clear()
+            mcp_mod._stop_mcp_loop()
+
+    def test_transport_teardown_marks_pending_rpc_lock_waiters(self):
+        """A call queued behind _rpc_lock when the transport tears down
+        fails fast instead of issuing a call on the dead session.
+
+        The teardown can race a call that is still waiting for the
+        per-server ``_rpc_lock``: the call_tool future is not registered
+        yet, so ``_cancel_in_flight_calls_for_server`` cannot cancel it.
+        The unconditional ``_call_dead_servers`` mark makes such waiters
+        fail fast on lock acquisition (pre-flight check in ``_call``) and
+        reach the retry path once the supervisor brings a fresh session
+        up and clears the mark.
+        """
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import tools.mcp_tool as mcp_mod
+
+        server_name = "teardown-rpclock-srv"
+        with mcp_mod._lock:
+            mcp_mod._servers.clear()
+            mcp_mod._server_connecting.clear()
+            mcp_mod._stdio_pids.clear()
+            mcp_mod._watchdog_fired_servers.clear()
+            mcp_mod._call_dead_servers.clear()
+            mcp_mod._in_flight_call_tasks.clear()
+            mcp_mod._server_error_counts.clear()
+            mcp_mod._server_breaker_opened_at.clear()
+            mcp_mod._server_trust_levels.clear()
+
+        srv = MagicMock()
+        srv._rpc_lock = asyncio.Lock()
+        srv._reconnect_event = asyncio.Event()
+        srv._reconnect_event.set()
+
+        def _fake_call_tool(*args, **kwargs):
+            _fake_call_tool.calls += 1
+            ok = SimpleNamespace(
+                isError=False,
+                structuredContent=None,
+                content=[SimpleNamespace(type="text", text="after-respawn")],
+            )
+            return asyncio.sleep(0.001, result=ok)
+
+        _fake_call_tool.calls = 0
+        srv.session.call_tool = MagicMock(side_effect=_fake_call_tool)
+        with mcp_mod._lock:
+            mcp_mod._servers[server_name] = srv
+
+        try:
+            mcp_mod._ensure_mcp_loop()
+            handler = mcp_mod._make_tool_handler(server_name, "do-thing", 5.0)
+
+            # Teardown races the call while it is still queued behind
+            # _rpc_lock: no call_tool future exists, so the helper only
+            # marks the server as teardown-dead.
+            mcp_mod._cancel_in_flight_calls_for_server(server_name)
+            with mcp_mod._lock:
+                assert server_name in mcp_mod._call_dead_servers
+                assert server_name not in mcp_mod._in_flight_call_tasks
+
+            def _fake_reconnect(*args, **kwargs):
+                # The supervisor respawned the transport; the fresh
+                # session's initialize clears the mark before readying.
+                with mcp_mod._lock:
+                    mcp_mod._call_dead_servers.discard(server_name)
+                return True
+
+            with patch.object(
+                mcp_mod, "_signal_reconnect_and_wait",
+                side_effect=_fake_reconnect,
+            ) as mock_reconnect:
+                result = handler({"arg": 1})
+
+            # The queued call failed fast on the dead mark (never issued
+            # a call_tool on the dead transport) and was retried exactly
+            # once after the reconnect cleared the mark.
+            assert result == '{"result": "after-respawn"}'
+            assert mock_reconnect.call_count == 1
+            assert _fake_call_tool.calls == 1
+            with mcp_mod._lock:
+                assert server_name not in mcp_mod._call_dead_servers
+                assert server_name not in mcp_mod._in_flight_call_tasks
+        finally:
+            with mcp_mod._lock:
+                mcp_mod._servers.clear()
+                mcp_mod._server_connecting.clear()
+                mcp_mod._stdio_pids.clear()
+                mcp_mod._watchdog_fired_servers.clear()
+                mcp_mod._call_dead_servers.clear()
+                mcp_mod._in_flight_call_tasks.clear()
+                mcp_mod._server_error_counts.clear()
+                mcp_mod._server_breaker_opened_at.clear()
+                mcp_mod._server_trust_levels.clear()
+            mcp_mod._stop_mcp_loop()

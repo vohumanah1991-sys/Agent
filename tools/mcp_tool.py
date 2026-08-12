@@ -1107,6 +1107,22 @@ class NonMcpEndpointError(ConnectionError):
     """
 
 
+class MCPStdioSubprocessDeadError(ConnectionError):
+    """Raised when a stdio MCP server's tracked subprocess has died.
+
+    Detected during an in-flight tool call: the tracked PID (recorded in
+    ``_stdio_pids`` at spawn time) is no longer alive, so the MCP read stream
+    is dead and the in-flight JSON-RPC response will never arrive. Without
+    fail-fast the call would hang until ``tool_timeout`` (default 300s)
+    elapses, tying up a circuit-breaker strike and an RPC lock for the full
+    window. Surface the death immediately so the model can back off and the
+    supervisor can respawn (#81995).
+
+    Subclasses :class:`ConnectionError` so callers that catch the broad class
+    still treat it as a transport problem.
+    """
+
+
 def _unwrap_exception_group(exc: BaseException) -> BaseException:
     """Extract the root-cause exception from anyio TaskGroup wrappers.
 
@@ -2187,6 +2203,9 @@ class MCPServerTask:
         self._lifecycle_started_at = now
         self._last_tool_call_at = now
         self._recycled_reason = None
+        # A fresh transport is live: a stale teardown-cancellation mark
+        # must not remap an unrelated cancellation on the new session.
+        _clear_call_dead_servers(self.name)
 
     def _stdio_recycle_reason(self, now: Optional[float] = None) -> Optional[str]:
         """Return the stdio recycle reason if idle/age limits have elapsed."""
@@ -2793,6 +2812,13 @@ class MCPServerTask:
             # teardown failed (common when the task is cancelled mid-way
             # on Linux, where setsid() children escape the parent cgroup).
             # Mark them as orphans so the next cleanup sweep can reap them.
+            # The transport is closing here — a response can never arrive
+            # on its read stream. Cancel any in-flight call_tool futures
+            # so pending calls fail fast instead of waiting out
+            # ``tool_timeout``; the PID-poll watchdog alone cannot cover
+            # this case because a stalled-but-alive subprocess leaves
+            # ``_stdio_subprocess_dead`` at ``False`` (#81995 triage).
+            _cancel_in_flight_calls_for_server(self.name)
             if new_pids:
                 from gateway.status import _pid_exists
                 _killpg = getattr(os, "killpg", None)
@@ -3771,6 +3797,10 @@ class MCPServerTask:
             await asyncio.gather(*self._pending_refresh_tasks, return_exceptions=True)
             self._pending_refresh_tasks.clear()
         self._deregister_tools()
+        # The session is being discarded — cancel any in-flight calls so
+        # they fail fast rather than waiting out ``tool_timeout`` on a
+        # read stream that is going away (#81995 triage).
+        _cancel_in_flight_calls_for_server(self.name)
         self.session = None
 
     def _deregister_tools(self) -> None:
@@ -4549,6 +4579,78 @@ def _handle_session_expired_and_retry(
     return None
 
 
+def _handle_subprocess_dead_and_retry(
+    server_name: str,
+    exc: BaseException,
+    retry_call,
+    op_description: str,
+):
+    """Trigger a transport reconnect and retry once when the stdio subprocess
+    died mid-call (#81995).
+
+    When the watchdog in :func:`_watch_stdio_subprocess` detects the tracked
+    subprocess PID has exited, an in-flight ``call_tool`` would otherwise
+    wait until ``tool_timeout`` (default 300s) before reporting failure.
+    Instead: signal a reconnect (the supervisor's lifecycle loop tears down
+    the dead stdio transport and spawns a fresh subprocess), wait briefly
+    for the new session to be ready, and retry the call once. If the retry
+    succeeds the model sees a transparent recovery; if it doesn't we return
+    ``None`` so the caller falls through to the generic error path.
+
+    Only fires for stdio transports: HTTP transports raise the same
+    ``MCPStdioSubprocessDeadError`` from a parallel watchdog branch but
+    ``_stdio_subprocess_dead`` returns ``None`` for them (no tracked PIDs)
+    and the watchdog never fires, so this helper never matches.
+    """
+    if not isinstance(exc, MCPStdioSubprocessDeadError):
+        return None
+
+    with _lock:
+        srv = _servers.get(server_name)
+    if srv is None or not hasattr(srv, "_reconnect_event"):
+        return None
+
+    loop = _mcp_loop
+    if loop is None or not loop.is_running():
+        return None
+
+    logger.info(
+        "MCP server '%s': stdio subprocess died during %s; "
+        "signalling supervisor reconnect and retrying once.",
+        server_name, op_description,
+    )
+
+    if not _signal_reconnect_and_wait(
+        server_name,
+        srv,
+        op_description=op_description,
+        timeout=15,
+    ):
+        logger.warning(
+            "MCP server '%s': reconnect did not ready within 15s after "
+            "stdio subprocess died; falling through to error response.",
+            server_name,
+        )
+        return None
+
+    try:
+        result = retry_call()
+        try:
+            parsed = json.loads(result)
+            if "error" not in parsed:
+                _reset_server_error(server_name)
+                return result
+        except (json.JSONDecodeError, TypeError):
+            _reset_server_error(server_name)
+            return result
+    except Exception as retry_exc:
+        logger.warning(
+            "MCP %s/%s retry after subprocess-dead reconnect failed: %s",
+            server_name, op_description, retry_exc,
+        )
+    return None
+
+
 # Exact raw server names whose ``supports_parallel_tool_calls`` config is True.
 # Raw identity matters: distinct names such as ``foo-bar`` and ``foo_bar`` both
 # sanitize to ``foo_bar`` but must not share policy.
@@ -4695,6 +4797,40 @@ def _try_acquire_mcp_discovery_lock() -> Any:
 # normal server shutdown.
 _stdio_pids: Dict[int, str] = {}  # pid -> server_name
 
+# Server names whose in-flight ``call_tool`` was cancelled by the fail-fast
+# watchdog in ``_watch_stdio_subprocess`` (i.e. the stdio subprocess died
+# mid-call, not a user interrupt).  ``_call`` consults this under ``_lock``
+# when it surfaces ``asyncio.CancelledError``: if the watchdog fired, the
+# cancellation is remapped to ``MCPStdioSubprocessDeadError`` so the sync
+# handler's ``except Exception`` path can reach
+# ``_handle_subprocess_dead_and_retry``; otherwise it is a genuine user
+# cancellation and propagates unchanged (#81995).
+_watchdog_fired_servers: Set[str] = set()
+
+# Server names whose stdio transport has been torn down (transport
+# teardown / session invalidation: the supervisor decided the session is
+# dead — keepalive failure, recycle, shutdown — or an exception exited
+# ``_run_stdio``). Set in ``_run_stdio``'s finally, cleared when the next
+# transport finishes initializing (``_mark_lifecycle_started``). ``_call``
+# consults this (alongside ``_watchdog_fired_servers``) when it surfaces
+# ``asyncio.CancelledError``: a teardown-cancelled call is remapped to
+# ``MCPStdioSubprocessDeadError`` so the sync handler's
+# reconnect-and-retry path runs against the fresh session the supervisor
+# spawns (#81995 triage: a stalled-but-alive subprocess never trips the
+# PID-poll watchdog because ``_stdio_subprocess_dead`` sees a live PID,
+# so the transport-teardown signal is the authoritative fail-fast
+# trigger; the PID poll stays as a backstop).
+_call_dead_servers: Set[str] = set()
+
+# In-flight ``call_tool`` futures, keyed by server name. Registered by
+# ``_call`` while a tool call is awaiting a response and discarded when
+# the call finishes. The transport teardown path
+# (``_cancel_in_flight_calls_for_server``) cancels every pending future
+# for a server when its session is being torn down, so pending calls
+# fail fast instead of waiting out ``tool_timeout`` on a read stream
+# that will never deliver.
+_in_flight_call_tasks: Dict[str, set] = {}
+
 # PIDs that survived their session context exit (SDK teardown failed to
 # terminate them).  These are detected in _run_stdio's finally block and
 # can be cleaned up asynchronously by _kill_orphaned_mcp_children().
@@ -4715,6 +4851,147 @@ _orphan_stdio_pid_servers: Dict[int, str] = {}
 # exited and been removed from the active map.  Empty on Windows
 # (``os.getpgid`` is POSIX-only).
 _stdio_pgids: Dict[int, int] = {}  # pid -> pgid
+
+
+def _stdio_subprocess_pids_for_server(server_name: str) -> List[int]:
+    """Snapshot the tracked stdio subprocess PIDs owned by ``server_name``.
+
+    Returns a snapshot copy (not a live view) so the caller can iterate
+    without holding ``_lock`` and without the list mutating underneath.
+    """
+    with _lock:
+        return [pid for pid, owner in _stdio_pids.items() if owner == server_name]
+
+
+def _stdio_subprocess_dead(server_name: str) -> Optional[bool]:
+    """Return whether the stdio subprocess for ``server_name`` is dead.
+
+    ``True``  — we have at least one tracked PID for this server and every
+                one of them has exited. No response will ever arrive on the
+                MCP read stream; fail-fast the in-flight call (#81995).
+    ``False`` — at least one tracked PID is still alive; keep waiting.
+    ``None``  — no PIDs tracked for this server (e.g. HTTP transport, or the
+                stdio subprocess hasn't been recorded yet). Callers should
+                treat this as "unknown, do not fail-fast on this signal".
+
+    Uses the cross-platform ``gateway.status._pid_exists`` helper (works on
+    both POSIX and Windows). We deliberately do NOT use ``os.kill(pid, 0)`` —
+    that is not a no-op on Windows (bpo-14484).
+    """
+    from gateway.status import _pid_exists
+
+    pids = _stdio_subprocess_pids_for_server(server_name)
+    if not pids:
+        return None
+    return not any(_pid_exists(pid) for pid in pids)
+
+
+# Poll interval for the in-flight ``call_tool`` fail-fast watchdog.
+# Short enough that a respawn is detected promptly (sub-second on POSIX
+# where _pid_exists is a /proc syscall); long enough that the polling
+# itself doesn't become load when the call succeeds quickly.
+_STDIO_FAILFAST_POLL_INTERVAL_S = 0.2
+
+
+async def _watch_stdio_subprocess(
+    server_name: str, call_task: "asyncio.Future"
+) -> None:
+    """Cancel ``call_task`` and raise ``MCPStdioSubprocessDeadError`` if the
+    stdio subprocess for ``server_name`` dies while ``call_task`` is in
+    flight.
+
+    Designed to run as a sibling task on the MCP event loop. Polls every
+    ``_STDIO_FAILFAST_POLL_INTERVAL_S`` until either ``call_task`` completes
+    (the call won — exit cleanly) or every tracked PID exits (the subprocess
+    is dead — cancel the call and signal failure). HTTP transports return
+    ``None`` from ``_stdio_subprocess_dead`` and the watchdog sleeps until
+    cancelled by the caller — zero overhead for non-stdio servers (#81995).
+    """
+    try:
+        while True:
+            await asyncio.sleep(_STDIO_FAILFAST_POLL_INTERVAL_S)
+            if call_task.done():
+                # The call won — let the caller await its result normally.
+                return
+            if _stdio_subprocess_dead(server_name):
+                # Subprocess is gone — no response will arrive. Cancel the
+                # in-flight call_tool future so the SDK's recv loop is
+                # unwound, then signal the failure to the caller.
+                if not call_task.done():
+                    # Record that THIS cancellation was watchdog-driven so
+                    # ``_call`` can remap the surfaced CancelledError to
+                    # ``MCPStdioSubprocessDeadError`` instead of letting a
+                    # bare BaseException escape the handler (#81995).
+                    with _lock:
+                        _watchdog_fired_servers.add(server_name)
+                    call_task.cancel()
+                raise MCPStdioSubprocessDeadError(
+                    f"MCP stdio subprocess for server '{server_name}' died "
+                    f"during an in-flight tool call; failing fast "
+                    f"(#81995)."
+                )
+    except asyncio.CancelledError:
+        # The caller finished (success, timeout, or error) and cancelled
+        # us — that's the expected exit path on every non-dead-subprocess
+        # outcome. Re-raise so the surrounding ``try/finally`` sees the
+        # cancellation cleanly.
+        raise
+
+
+def _mark_in_flight_call(server_name: str, call_task: "asyncio.Future") -> None:
+    """Register an in-flight ``call_tool`` future for ``server_name``."""
+    with _lock:
+        _in_flight_call_tasks.setdefault(server_name, set()).add(call_task)
+
+
+def _unmark_in_flight_call(server_name: str, call_task: "asyncio.Future") -> None:
+    """Discard a finished ``call_tool`` future for ``server_name``."""
+    with _lock:
+        pending = _in_flight_call_tasks.get(server_name)
+        if pending is None:
+            return
+        pending.discard(call_task)
+        if not pending:
+            _in_flight_call_tasks.pop(server_name, None)
+
+
+def _cancel_in_flight_calls_for_server(server_name: str) -> None:
+    """Cancel every pending ``call_tool`` future for ``server_name``.
+
+    Called from the stdio transport teardown path (``_run_stdio``'s
+    finally) and ``MCPServerTask.shutdown``. A session that is being torn
+    down will never deliver a response on its read stream, so the
+    in-flight calls would otherwise sit until ``tool_timeout`` (default
+    300s) — the stalled-subprocess case where the PID-poll watchdog can't
+    fire because the subprocess is alive. Cancelling the futures surfaces
+    ``asyncio.CancelledError`` at ``await call_task``; ``_call`` remaps it
+    to ``MCPStdioSubprocessDeadError`` via ``_call_dead_servers`` so the
+    handler's reconnect-and-retry path runs against the fresh session the
+    supervisor spawns (#81995).
+
+    Also marks the server in ``_call_dead_servers`` unconditionally (even
+    when nothing is pending) so a call that is still waiting on
+    ``_rpc_lock`` when the teardown happens sees the mark when it
+    acquires the lock and fails fast instead of issuing a call on the
+    dead transport. The mark is cleared when the next transport
+    initializes (``_mark_lifecycle_started``).
+    """
+    with _lock:
+        _call_dead_servers.add(server_name)
+        pending = _in_flight_call_tasks.get(server_name)
+        for call_task in list(pending or ()):
+            if not call_task.done():
+                call_task.cancel()
+
+
+def _clear_call_dead_servers(server_name: str) -> None:
+    """Clear the teardown-cancellation mark for ``server_name``.
+
+    Called when a fresh transport finishes initializing, so a stale mark
+    can never remap a later, unrelated cancellation of the new session.
+    """
+    with _lock:
+        _call_dead_servers.discard(server_name)
 
 
 def _snapshot_child_pids() -> set:
@@ -5408,7 +5685,99 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 # it and detect the gateway platform / session for routing.
                 server._pending_call_context = contextvars.copy_context()
                 try:
-                    result = await server.session.call_tool(tool_name, arguments=args)
+                    # Transport teardown raced this call: the session is
+                    # being discarded (stalled subprocess / supervisor
+                    # recycle / shutdown) and a response can never arrive.
+                    # Fail fast instead of issuing a call on the dead
+                    # transport — the handler's reconnect-and-retry path
+                    # will use the fresh session the supervisor spawns
+                    # (#81995). The mark is cleared once the next
+                    # transport initializes, so the retry's re-entry into
+                    # ``_call`` passes this check.
+                    with _lock:
+                        transport_dead = server_name in _call_dead_servers
+                    if transport_dead:
+                        raise MCPStdioSubprocessDeadError(
+                            f"MCP stdio subprocess for server "
+                            f"'{server_name}' is being torn down; failing "
+                            f"fast (#81995)."
+                        )
+                    # Fail-fast watchdog: when the stdio subprocess dies
+                    # mid-call, the MCP read stream EOFs but the SDK's
+                    # in-flight ``call_tool`` coroutine can sit waiting on
+                    # the read queue until ``tool_timeout`` (default 300s)
+                    # elapses — too long to recover from a respawn, and
+                    # burns circuit-breaker strikes in the meantime.
+                    # Spawn a sibling task on the same MCP loop that polls
+                    # the tracked subprocess PIDs; if every tracked PID
+                    # exits, cancel the call_tool future and raise a
+                    # ``MCPStdioSubprocessDeadError`` so the caller falls
+                    # through to the supervisor-respawn path immediately
+                    # (#81995). HTTP transports have no tracked PIDs, so
+                    # ``_stdio_subprocess_dead`` returns ``None`` and the
+                    # watchdog is a silent no-op.
+                    call_task = asyncio.ensure_future(
+                        server.session.call_tool(tool_name, arguments=args)
+                    )
+                    watchdog_task = asyncio.ensure_future(
+                        _watch_stdio_subprocess(server_name, call_task)
+                    )
+                    # Register the in-flight future so the transport
+                    # teardown path can cancel it (see
+                    # ``_cancel_in_flight_calls_for_server``).
+                    _mark_in_flight_call(server_name, call_task)
+                    try:
+                        result = await call_task
+                    except asyncio.CancelledError:
+                        # The watchdog cancelled ``call_task`` because the
+                        # stdio subprocess died mid-call, or the transport
+                        # teardown cancelled it because the session was
+                        # invalidated (stalled subprocess case — the PID
+                        # poll can't fire while a live PID is tracked):
+                        # remap the surfaced CancelledError (a
+                        # BaseException, which the sync handler's
+                        # ``except Exception`` cannot see) to
+                        # ``MCPStdioSubprocessDeadError`` so the handler's
+                        # reconnect-and-retry path actually runs (#81995).
+                        # A genuine user cancellation (``_run_on_mcp_loop``
+                        # interrupt or timeout) leaves both flags unset and
+                        # re-raises unchanged.
+                        with _lock:
+                            watchdog_fired = (
+                                server_name in _watchdog_fired_servers
+                            )
+                            if watchdog_fired:
+                                # Consumed here — a later, unrelated
+                                # cancellation must not be remapped.
+                                _watchdog_fired_servers.discard(server_name)
+                            teardown_fired = server_name in _call_dead_servers
+                            # ``_call_dead_servers`` is deliberately NOT
+                            # consumed here: the teardown cancelled every
+                            # in-flight call (parallel-safe servers can
+                            # have several) AND marks calls still queued
+                            # behind ``_rpc_lock``, so the flag must stay
+                            # visible to all of them. It is cleared once
+                            # the supervisor's fresh transport
+                            # initializes (``_mark_lifecycle_started``),
+                            # which happens before the retry re-enters
+                            # this code.
+                        if watchdog_fired or teardown_fired:
+                            raise MCPStdioSubprocessDeadError(
+                                f"MCP stdio subprocess for server "
+                                f"'{server_name}' died during an in-flight "
+                                f"tool call; failing fast (#81995)."
+                            ) from None
+                        raise
+                    finally:
+                        _unmark_in_flight_call(server_name, call_task)
+                        # Always cancel the watchdog so it doesn't outlive
+                        # the call (and so its ``asyncio.wait`` releases).
+                        if not watchdog_task.done():
+                            watchdog_task.cancel()
+                            try:
+                                await watchdog_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
                 finally:
                     server._pending_call_context = None
             # The RPC round-trip completed — the session is demonstrably
@@ -5529,6 +5898,18 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # but skips OAuth recovery because the access token is
             # still valid — only the server-side session is stale.
             recovered = _handle_session_expired_and_retry(
+                server_name, exc, _call_once,
+                f"tools/call {tool_name}",
+            )
+            if recovered is not None:
+                return recovered
+
+            # stdio subprocess died mid-call (#81995): the fail-fast
+            # watchdog raised ``MCPStdioSubprocessDeadError`` so we
+            # don't burn the full ``tool_timeout`` waiting on a dead
+            # pipe. Signal a reconnect (supervisor respawns the
+            # subprocess) and retry once before reporting failure.
+            recovered = _handle_subprocess_dead_and_retry(
                 server_name, exc, _call_once,
                 f"tools/call {tool_name}",
             )
