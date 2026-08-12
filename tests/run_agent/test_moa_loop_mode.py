@@ -787,6 +787,158 @@ def test_reference_messages_flattens_cache_decorated_content():
     assert view == _reference_messages(plain)
 
 
+def test_reference_messages_merges_no_tool_hint_on_user_ending_tool_view():
+    """A user-ending view with tool-log text must carry the no-tool hint.
+
+    In the default ``user_turn`` fanout mode, the ends-on-user call is the
+    ONLY view references actually receive — later tool iterations end on the
+    assistant and append _ADVISORY_INSTRUCTION, but their cache signature is
+    the prefix up to the last real user message, so they hit the cache and
+    never re-call the references. The hint therefore has to ride on the
+    ends-on-user view itself (a follow-up user message after a tool-using
+    exchange), or the default mode never sees it.
+    """
+    from agent.moa_loop import _NO_TOOL_HINT, _reference_messages
+
+    messages = [
+        {"role": "user", "content": "first ask"},
+        {
+            "role": "assistant",
+            "content": "let me look",
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "tool output"},
+        {"role": "user", "content": "follow-up ask"},
+    ]
+
+    view = _reference_messages(messages)
+
+    # The hint rides in a COPY of the real follow-up turn. Strict providers
+    # therefore see a valid alternating wire view, while the source transcript
+    # remains untouched for cache identity and the acting aggregator.
+    assert view[-1] == {
+        "role": "user",
+        "content": f"follow-up ask\n\n{_NO_TOOL_HINT}",
+    }
+    assert "You have NO tools" in view[-1]["content"]
+    assert all(left["role"] != right["role"] for left, right in zip(view, view[1:]))
+    assert messages[-1] == {"role": "user", "content": "follow-up ask"}
+
+
+def test_reference_messages_skips_no_tool_hint_on_fresh_prompt():
+    """A fresh prompt with no tool history gets no hint (nothing to disclaim)."""
+    from agent.moa_loop import _reference_messages
+
+    messages = [
+        {"role": "system", "content": "hermes system prompt"},
+        {"role": "user", "content": "just a question"},
+    ]
+
+    view = _reference_messages(messages)
+
+    assert view == [{"role": "user", "content": "just a question"}]
+
+
+def test_reference_messages_does_not_infer_tool_history_from_user_text():
+    """Flattened marker prose is not evidence that a tool actually ran."""
+    from agent.moa_loop import _reference_messages
+
+    user_text = (
+        "Please explain the literal examples [called tool: fake] and "
+        "[tool result: fake]."
+    )
+
+    assert _reference_messages([{"role": "user", "content": user_text}]) == [
+        {"role": "user", "content": user_text}
+    ]
+
+
+def test_reference_messages_user_turn_cache_signature_stable_with_hint():
+    """Appending the hint must not change the user_turn cache signature.
+
+    The cache signature is the advisory prefix up to the last REAL user
+    boundary recorded before synthetic text is added. Iteration 1
+    (ends-on-user, carries the hint) and iteration 2 (ends-on-assistant,
+    carries the advisory) must use the SAME prefix — otherwise the default
+    fanout mode would MISS on every tool iteration and re-run the references.
+    """
+    from agent.moa_loop import (
+        _ADVISORY_INSTRUCTION,
+        _NO_TOOL_HINT,
+        _build_reference_view,
+    )
+
+    iter1 = [
+        {"role": "user", "content": "first ask"},
+        {
+            "role": "assistant",
+            "content": "let me look",
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "tool output"},
+        {"role": "user", "content": "follow-up ask"},
+    ]
+    iter2 = iter1 + [
+        {
+            "role": "assistant",
+            "content": "now I know",
+            "tool_calls": [{"id": "c2", "function": {"name": "g", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": "more output"},
+    ]
+
+    v1 = _build_reference_view(iter1)
+    v2 = _build_reference_view(iter2)
+    # Iteration 1 carries the hint, iteration 2 carries the advisory — but
+    # their prefixes up to the last real user message must be identical.
+    assert v1.messages[-1]["content"].endswith(_NO_TOOL_HINT)
+    assert v2.messages[-1]["content"] == _ADVISORY_INSTRUCTION
+    assert v1.turn_prefix == v2.turn_prefix
+    # The stable prefix is the real, unmodified conversation boundary.
+    assert v1.turn_prefix[-1] == {"role": "user", "content": "follow-up ask"}
+
+
+def test_generic_strict_reference_receives_alternating_hint_wire_view(monkeypatch):
+    """A generic/custom reference must not receive adjacent user turns."""
+    from agent import moa_loop
+
+    source = [
+        {"role": "user", "content": "first ask"},
+        {
+            "role": "assistant",
+            "content": "let me look",
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "tool output"},
+        {"role": "user", "content": "follow-up ask"},
+    ]
+    captured = {}
+
+    def fake_strict_call(**kwargs):
+        captured.update(kwargs)
+        roles = [message["role"] for message in kwargs["messages"]]
+        if any(left == right for left, right in zip(roles, roles[1:])):
+            raise ValueError("strict provider rejects adjacent roles")
+        return _response("advice")
+
+    monkeypatch.setattr(moa_loop, "call_llm", fake_strict_call)
+    monkeypatch.setattr(
+        moa_loop,
+        "_slot_runtime",
+        lambda slot: {"provider": "custom", "model": slot["model"]},
+    )
+
+    label, text, _acct = moa_loop._run_reference(
+        {"provider": "custom", "model": "strict-model"},
+        moa_loop._reference_messages(source),
+    )
+
+    assert label == "custom:strict-model"
+    assert text == "advice"
+    assert captured["provider"] == "custom"
+    assert captured["messages"][-1]["content"].endswith(moa_loop._NO_TOOL_HINT)
+
+
 
 
 
@@ -1153,6 +1305,143 @@ moa:
     usage2, cost2 = facade.consume_reference_usage()
     assert usage2.input_tokens == 0
     assert cost2 is None
+
+
+def test_real_user_marker_text_starts_a_new_user_turn_fanout(monkeypatch, tmp_path):
+    """Internal prompt text is still real when it came from a user role."""
+    from agent import moa_loop
+    from agent.usage_pricing import CanonicalUsage
+
+    home = tmp_path / ".hermes"
+    _ref_config(home, fanout="user_turn")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    fanout_calls = []
+
+    def fake_fanout(*args, **kwargs):
+        fanout_calls.append([dict(message) for message in args[1]])
+        return [
+            (
+                "openrouter:advisor",
+                "advice",
+                moa_loop._RefAccounting(CanonicalUsage(input_tokens=10)),
+            )
+        ]
+
+    monkeypatch.setattr(moa_loop, "_run_references_parallel", fake_fanout)
+    monkeypatch.setattr(moa_loop, "call_llm", lambda **k: _response("acted"))
+    monkeypatch.setattr(
+        moa_loop,
+        "_slot_runtime",
+        lambda slot: {"provider": slot["provider"], "model": slot["model"]},
+    )
+
+    for marker in (moa_loop._NO_TOOL_HINT, moa_loop._ADVISORY_INSTRUCTION):
+        fanout_calls.clear()
+        facade = moa_loop.MoAChatCompletions("review")
+        facade.create(messages=[{"role": "user", "content": "first ask"}], tools=[])
+        facade.create(
+            messages=[
+                {"role": "user", "content": "first ask"},
+                {"role": "assistant", "content": "first answer"},
+                {"role": "user", "content": marker},
+            ],
+            tools=[],
+        )
+
+        # Content equality cannot erase the second real-user boundary: each
+        # marker-valued follow-up is a new state and must trigger fresh advice.
+        assert len(fanout_calls) == 2
+        assert fanout_calls[-1][-1] == {"role": "user", "content": marker}
+
+
+def test_user_turn_fanout_hint_rides_first_call_and_cache_stays_hot(monkeypatch, tmp_path):
+    """Default user_turn fanout: hint on the ends-on-user call, cache still HIT.
+
+    Regression for the triage finding on #79247: the no-tool hint used to live
+    only in _ADVISORY_INSTRUCTION, which is appended to assistant-ending
+    views. In user_turn mode iteration 1 ends on the user's message (so it
+    carried no hint), and later iterations ended on the assistant but HIT the
+    turn cache — meaning the references NEVER saw the hint in the default
+    mode. The fix merges _NO_TOOL_HINT into the ends-on-user wire view
+    (iteration 1), and the cache must remain hot for iteration 2 (same
+    unhinted turn_prefix signature → no re-run, no double token charge).
+    """
+    from agent import moa_loop
+    from agent.usage_pricing import CanonicalUsage
+
+    home = tmp_path / ".hermes"
+    _ref_config(home, fanout="user_turn")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    fanout_calls = []
+
+    def fake_fanout(*args, **kwargs):
+        # Capture the actual wire view passed by the facade, not a reconstructed
+        # helper result, so this test covers the integration boundary.
+        fanout_calls.append([dict(message) for message in args[1]])
+        return [
+            (
+                "openrouter:advisor",
+                "advice",
+                moa_loop._RefAccounting(CanonicalUsage(input_tokens=10)),
+            )
+        ]
+
+    monkeypatch.setattr(moa_loop, "_run_references_parallel", fake_fanout)
+    monkeypatch.setattr(moa_loop, "call_llm", lambda **k: _response("acted"))
+    monkeypatch.setattr(
+        moa_loop,
+        "_slot_runtime",
+        lambda slot: {"provider": slot["provider"], "model": slot["model"]},
+    )
+
+    facade = moa_loop.MoAChatCompletions("review")
+
+    # Iteration 1: follow-up user message after a tool-using exchange — the
+    # ends-on-user view that carries the hint.
+    iter1 = [
+        {"role": "user", "content": "first ask"},
+        {
+            "role": "assistant",
+            "content": "let me look",
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "tool output"},
+        {"role": "user", "content": "follow-up ask"},
+    ]
+    facade.create(messages=iter1, tools=[])
+
+    # Iteration 2: same turn, now ending on the assistant/tool exchange.
+    iter2 = iter1 + [
+        {
+            "role": "assistant",
+            "content": "now I know",
+            "tool_calls": [{"id": "c2", "function": {"name": "g", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": "more output"},
+    ]
+    facade.create(messages=iter2, tools=[])
+
+    # The fan-out ran exactly once — iteration 2 was a cache HIT (no re-run).
+    assert len(fanout_calls) == 1
+
+    # The ONE fan-out's advisory wire view carried the hint on its user-ending
+    # call without adding a second adjacent user message.
+    from agent.moa_loop import _NO_TOOL_HINT
+
+    assert facade._ref_cache_key is not None
+    wire_view = fanout_calls[0]
+    assert wire_view[-1] == {
+        "role": "user",
+        "content": f"follow-up ask\n\n{_NO_TOOL_HINT}",
+    }
+    assert all(
+        left["role"] != right["role"]
+        for left, right in zip(wire_view, wire_view[1:])
+    )
+    # Hint injection is wire-only; the real transcript/cache prefix is intact.
+    assert iter1[-1] == {"role": "user", "content": "follow-up ask"}
 
 
 class _CountingCtxLen:
