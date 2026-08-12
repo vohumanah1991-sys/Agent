@@ -38,6 +38,7 @@ from hermes_constants import (
     get_hermes_dir,
     get_hermes_home,
 )
+from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 from utils import atomic_replace
 
 logger = logging.getLogger(__name__)
@@ -155,10 +156,13 @@ def _read_allowlist_env(env_var: str) -> str:
     borrowing the process value.  Unscoped callers (single-profile CLI /
     admin endpoints) keep the legacy ``os.getenv`` read.
 
-    TODO(profile-secrets): the grant mirror below still WRITES through
-    ``hermes_cli.config.save_env_value`` / ``remove_env_value``, which target
-    the root ``.env`` — those writes need a profile-aware counterpart before
-    pairing grants can be mirrored correctly under multiplexing.
+    NOTE: profile-scoped callers must NOT use this helper — the dashboard
+    approval path does not install the requested profile's secret scope, so
+    this read falls back to the process environment (the root allowlist) and
+    the subsequent profile-scoped write copies that root value into the
+    profile's ``.env``, clobbering the profile's own allowlist. Use
+    :func:`_read_profile_allowlist_env` so read and write resolve the same
+    scope (``#77490`` follow-up review).
     """
     try:
         from agent.secret_scope import UnscopedSecretError, get_secret
@@ -172,7 +176,39 @@ def _read_allowlist_env(env_var: str) -> str:
     return (os.getenv(env_var) or "").strip()
 
 
-def _sync_allowlist_add(platform: str, user_id: str) -> None:
+def _profile_home_dir(profile: str) -> Path:
+    """Resolve a profile's home directory the same way ``PairingStore`` does.
+
+    Uses ``get_default_hermes_root()`` (not ``get_hermes_home()``) so the
+    resolution stays correct even when the current process ``HERMES_HOME`` is
+    itself a profile home — nesting ``profiles`` under a profile home would
+    silently write to the wrong ``.env`` (``#77490``).
+    """
+    root = get_default_hermes_root()
+    return root if profile == "default" else root / "profiles" / profile
+
+
+def _read_profile_allowlist_env(env_var: str, profile: str) -> str:
+    """Read an allowlist env var from a profile's OWN ``.env`` file.
+
+    The grant mirror WRITES into the profile ``.env``, so the starting value
+    must come from the same file — not the process environment / installed
+    secret scope, which may hold the root (or another profile's) allowlist.
+    Reading and writing different scopes is exactly the cross-profile grant
+    leak ``#77490`` follow-up flagged.
+    """
+    try:
+        from agent.secret_scope import load_env_file
+
+        secrets = load_env_file(_profile_home_dir(profile) / ".env")
+        return (secrets.get(env_var) or "").strip()
+    except Exception:
+        return ""
+
+
+def _sync_allowlist_add(
+    platform: str, user_id: str, *, profile: Optional[str] = None
+) -> None:
     """Add ``user_id`` to the platform allowlist env var IF one is configured.
 
     Option (i): only materialize the grant into the allowlist when the operator
@@ -180,11 +216,23 @@ def _sync_allowlist_add(platform: str, user_id: str) -> None:
     allowlist) we do nothing — the pairing store remains the grant record and
     the authz union honors it, so we never silently convert an open gateway into
     a locked one on first pairing.
+
+    When ``profile`` is set, the allowlist write targets the profile's own
+    ``.env`` (``<HERMES_HOME>/profiles/<profile>/.env``) instead of the root
+    ``.env``, preventing cross-profile credential leakage under multiplexing
+    (``#77490``).
     """
     env_var = _allowlist_env_for_platform(platform)
     if not env_var:
         return
-    current = _read_allowlist_env(env_var)
+    if profile:
+        # Read AND write must resolve the same profile scope. The dashboard
+        # approval path does not install the profile's secret scope, so the
+        # unscoped read would fall back to the process/root allowlist and copy
+        # root grants into the profile .env (#77490 follow-up review).
+        current = _read_profile_allowlist_env(env_var, profile)
+    else:
+        current = _read_allowlist_env(env_var)
     if not current:
         return  # No allowlist configured — leave the gateway open (option i).
     ids = _split_allowlist(current)
@@ -194,7 +242,14 @@ def _sync_allowlist_add(platform: str, user_id: str) -> None:
     try:
         from hermes_cli.config import save_env_value
 
-        save_env_value(env_var, ",".join(ids))
+        if profile:
+            token = set_hermes_home_override(str(_profile_home_dir(profile)))
+            try:
+                save_env_value(env_var, ",".join(ids))
+            finally:
+                reset_hermes_home_override(token)
+        else:
+            save_env_value(env_var, ",".join(ids))
     except Exception:
         # Best-effort: the pairing store grant still authorizes via the union,
         # so a failure here degrades to "grant recorded but not mirrored".
@@ -289,7 +344,9 @@ def _sync_live_adapter_allowlist_remove(platform: str, user_id: str) -> None:
                 pass
 
 
-def _sync_allowlist_remove(platform: str, user_id: str) -> None:
+def _sync_allowlist_remove(
+    platform: str, user_id: str, *, profile: Optional[str] = None
+) -> None:
     """Remove ``user_id`` (and WhatsApp alias equivalents) from the allowlist.
 
     Matching must mirror PairingStore / authz WhatsApp alias rules: approve
@@ -300,11 +357,22 @@ def _sync_allowlist_remove(platform: str, user_id: str) -> None:
     Also clears matching entries from any in-process platform adapter
     ``_allow_from`` snapshot so sole-entry revocation is effective without a
     gateway restart.
+
+    When ``profile`` is set, the removal targets the profile's own ``.env``
+    (``<HERMES_HOME>/profiles/<profile>/.env``) instead of the root ``.env``,
+    preventing cross-profile credential leakage under multiplexing (``#77490``).
     """
     env_var = _allowlist_env_for_platform(platform)
     if not env_var:
         return
-    current = _read_allowlist_env(env_var)
+    if profile:
+        # Read AND write must resolve the same profile scope (see
+        # _sync_allowlist_add) — otherwise the unscoped read falls back to
+        # the process/root allowlist and the profile write removes the wrong
+        # entries / copies root grants across the boundary (#77490).
+        current = _read_profile_allowlist_env(env_var, profile)
+    else:
+        current = _read_allowlist_env(env_var)
     if not current:
         return  # No allowlist configured — do not touch config-only snapshots.
     ids = _split_allowlist(current)
@@ -318,10 +386,20 @@ def _sync_allowlist_remove(platform: str, user_id: str) -> None:
     try:
         from hermes_cli.config import save_env_value, remove_env_value
 
-        if remaining:
-            save_env_value(env_var, ",".join(remaining))
+        def _write(value_remaining: bool) -> None:
+            if value_remaining:
+                save_env_value(env_var, ",".join(remaining))
+            else:
+                remove_env_value(env_var)
+
+        if profile:
+            token = set_hermes_home_override(str(_profile_home_dir(profile)))
+            try:
+                _write(bool(remaining))
+            finally:
+                reset_hermes_home_override(token)
         else:
-            remove_env_value(env_var)
+            _write(bool(remaining))
     except Exception:
         pass
     _sync_live_adapter_allowlist_remove(platform, user_id)
@@ -552,7 +630,7 @@ class PairingStore:
         # Mirror the grant into the operator's allowlist when one is configured
         # (option i), so the pairing store and the allowlist stay a single
         # visible source of truth. No-op on open gateways.
-        _sync_allowlist_add(platform, normalized_user_id)
+        _sync_allowlist_add(platform, normalized_user_id, profile=self._profile)
 
     def revoke(self, platform: str, user_id: str) -> bool:
         """Remove a user from the approved list. Returns True if found."""
@@ -571,7 +649,7 @@ class PairingStore:
                 # Keep the allowlist mirror in sync: revoking a paired user
                 # also removes the entry the approval added (option i). No-op if
                 # the user was added to the allowlist by other means.
-                _sync_allowlist_remove(platform, user_id)
+                _sync_allowlist_remove(platform, user_id, profile=self._profile)
                 return True
         return False
 
