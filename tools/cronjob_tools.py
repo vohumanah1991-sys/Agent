@@ -336,6 +336,22 @@ def _origin_from_env() -> Optional[Dict[str, str]]:
             # gateway.mirror.mirror_to_session. Harmless for DMs/shared sessions.
             "user_id": get_session_env("HERMES_SESSION_USER_ID") or None,
         }
+
+    # Desktop conversations use the TUI gateway rather than a messaging
+    # platform, so they intentionally have no HERMES_SESSION_PLATFORM/chat id.
+    # Their durable session key is nevertheless a precise return address for
+    # the desktop notification poller. Keep this distinct from a real gateway
+    # platform: cron.scheduler routes it through that local session bridge,
+    # never through a process-wide desktop env gate.
+    if get_session_env("HERMES_SESSION_SOURCE").strip().lower() == "desktop":
+        session_key = get_session_env("HERMES_SESSION_KEY").strip()
+        if session_key:
+            return {
+                "platform": "desktop",
+                "chat_id": session_key,
+                "session_key": session_key,
+                "session_id": get_session_env("HERMES_SESSION_ID") or None,
+            }
     return None
 
 
