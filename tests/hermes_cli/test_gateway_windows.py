@@ -1,5 +1,6 @@
 """Tests for hermes_cli.gateway_windows."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,189 @@ def test_build_gateway_argv_keeps_venv_console_python_for_uv_venv(monkeypatch, t
     assert cwd == str(hermes_home.resolve())
     assert env_overlay["VIRTUAL_ENV"] == str(project / "venv")
     assert str(project) in env_overlay["PYTHONPATH"].split(gateway_windows.os.pathsep)
+
+
+def test_build_gateway_cmd_script_forwards_proxy_env(monkeypatch):
+    """The .cmd launcher must forward the user's proxy env so a logon/Startup
+    gateway (running outside the interactive shell) still reaches Telegram/
+    Discord/HTTP (issue #83683). Proxy values are loaded at RUNTIME from
+    proxy-env.txt via `for /f` — they must NOT be interpolated into the script
+    text, so a value containing & | " ^ % or a line break cannot inject a
+    command (reviewer note on PR #83720). The loader must still precede the
+    blocking python invocation."""
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:8080")
+    content = gateway_windows._build_gateway_cmd_script(
+        r"C:\venv\Scripts\python.exe", r"C:\Hermes", r"C:\Hermes", "--profile work"
+    )
+    # No inline interpolation -> injection-safe.
+    assert 'set "TELEGRAM_PROXY=socks5://127.0.0.1:1080"' not in content
+    assert 'set "HTTPS_PROXY=http://proxy.example.com:8080"' not in content
+    # The runtime loader is present and references proxy-env.txt.
+    assert 'for /f "usebackq tokens=1* delims==" %%k in' in content
+    assert "proxy-env.txt" in content
+    # Base vars still present.
+    assert 'set "HERMES_HOME=C:\\Hermes"' in content
+
+    # Ordering invariant: the loader block must precede the gateway command
+    # line (the blocking invocation). A `set` after it never reaches the child.
+    lines = content.split("\r\n")
+    loader_idx = next(
+        i for i, ln in enumerate(lines) if ln.startswith("  for /f")
+    )
+    invoke_idx = next(
+        i for i, ln in enumerate(lines) if "hermes_cli.main" in ln
+    )
+    assert loader_idx < invoke_idx, (
+        f"proxy loader (line {loader_idx}) must precede gateway invocation (line {invoke_idx})"
+    )
+
+
+def test_proxy_env_snapshot_rejects_cmd_unsafe_values(monkeypatch, tmp_path):
+    """Proxy values containing CMD metacharacters / line breaks must be dropped
+    from the snapshot (and the proxy-env.txt loaded by the .cmd launcher) so
+    they can never escape the `set "KEY=VALUE"` assignment (PR #83720 review).
+    A safe URL is kept; dangerous payloads never reach the launchers."""
+    import json as _json
+
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir()
+
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    monkeypatch.setenv("HTTPS_PROXY", 'http://x" & echo HACKED & rem ')
+    monkeypatch.setenv("HTTP_PROXY", "http://y\r\n& whoami")
+    monkeypatch.setenv("ALL_PROXY", "socks5://z%SYSTEMROOT%")
+
+    gateway_windows._write_proxy_env_snapshot(str(hermes_home))
+
+    json_path = gateway_windows.get_proxy_env_snapshot_path(str(hermes_home))
+    txt_path = gateway_windows.get_proxy_env_txt_path(str(hermes_home))
+    written = _json.loads(json_path.read_text(encoding="utf-8"))
+    txt = txt_path.read_text(encoding="utf-8")
+
+    # Safe value kept; dangerous values dropped.
+    assert written.get("TELEGRAM_PROXY") == "socks5://127.0.0.1:1080"
+    assert "HTTPS_PROXY" not in written
+    assert "HTTP_PROXY" not in written
+    assert "ALL_PROXY" not in written
+    # The flat file must not carry the injectable payloads.
+    assert "HACKED" not in txt
+    assert "whoami" not in txt
+
+
+def test_build_gateway_vbs_script_forwards_proxy_env(monkeypatch):
+    """The console-less .vbs launcher must bake the user's proxy env too
+    (issue #83683)."""
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    content = gateway_windows._build_gateway_vbs_script(
+        r"C:\venv\Scripts\python.exe", r"C:\Hermes", r"C:\Hermes", "--profile work"
+    )
+    assert 'env.Item("TELEGRAM_PROXY") = "socks5://127.0.0.1:1080"' in content
+
+
+def test_build_gateway_argv_loads_proxy_snapshot(monkeypatch, tmp_path):
+    """The direct-spawn path (manual start + desktop recovery relaunch) must
+    reload the proxy env snapshot so a gateway launched by the desktop backend
+    still gets the user's proxy (issue #83683). The snapshot only FILLS proxy
+    keys absent from the live environment — a stale snapshot must never
+    override a live proxy value (reviewer note on PR #83720)."""
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir()
+    project = tmp_path / "project"
+    scripts = project / "venv" / "Scripts"
+    site_packages = project / "venv" / "Lib" / "site-packages"
+    scripts.mkdir(parents=True)
+    site_packages.mkdir(parents=True)
+    venv_python = scripts / "python.exe"
+    venv_python.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(gateway_windows.sys, "platform", "win32")
+    monkeypatch.setattr(gateway, "PROJECT_ROOT", project)
+    monkeypatch.setattr(gateway, "get_python_path", lambda: str(venv_python))
+    monkeypatch.setattr(gateway, "_profile_arg", lambda hermes_home: "")
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: str(hermes_home))
+
+    # No snapshot yet, and live env empty (as the desktop backend process
+    # lacks the user's shell env) -> the overlay carries no proxy.
+    monkeypatch.delenv("TELEGRAM_PROXY", raising=False)
+    argv, cwd, env_overlay = gateway_windows._build_gateway_argv()
+    assert "TELEGRAM_PROXY" not in env_overlay
+
+    # Install-time snapshot captures a proxy the live environment lacks...
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    gateway_windows._write_proxy_env_snapshot(str(hermes_home))
+    # ...then the live env loses it (as the desktop backend process would).
+    monkeypatch.delenv("TELEGRAM_PROXY", raising=False)
+    argv, cwd, env_overlay = gateway_windows._build_gateway_argv()
+    # The snapshot gap-fills the missing key.
+    assert env_overlay["TELEGRAM_PROXY"] == "socks5://127.0.0.1:1080"
+
+
+def test_build_gateway_argv_live_proxy_wins_over_snapshot(monkeypatch, tmp_path):
+    """The direct-spawn overlay must let a LIVE proxy value win over the
+    install-time snapshot, so a user who changes their proxy after install is
+    never routed through the stale snapshot (reviewer note on PR #83720). The
+    snapshot only fills proxy keys ABSENT from the live environment — which is
+    exactly how the desktop backend's recovery relaunch (no user shell env)
+    still gets proxy (issue #83683)."""
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir()
+    project = tmp_path / "project"
+    scripts = project / "venv" / "Scripts"
+    site_packages = project / "venv" / "Lib" / "site-packages"
+    scripts.mkdir(parents=True)
+    site_packages.mkdir(parents=True)
+    venv_python = scripts / "python.exe"
+    venv_python.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(gateway_windows.sys, "platform", "win32")
+    monkeypatch.setattr(gateway, "PROJECT_ROOT", project)
+    monkeypatch.setattr(gateway, "get_python_path", lambda: str(venv_python))
+    monkeypatch.setattr(gateway, "_profile_arg", lambda hermes_home: "")
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: str(hermes_home))
+
+    # Snapshot captures a STALE proxy value (install time), live env empty.
+    monkeypatch.delenv("TELEGRAM_PROXY", raising=False)
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://stale:1080")
+    gateway_windows._write_proxy_env_snapshot(str(hermes_home))
+
+    # Spawning process now carries a FRESH, different proxy value.
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://current:1080")
+    argv, cwd, env_overlay = gateway_windows._build_gateway_argv()
+    # Replicate _spawn_detached's merge: live env wins, snapshot only fills gaps.
+    merged = {**os.environ, **env_overlay}
+    # Live value must win — traffic must not go through the stale snapshot.
+    assert merged["TELEGRAM_PROXY"] == "socks5://current:1080"
+    # The overlay must NOT have overridden the live value with the stale one.
+    assert env_overlay.get("TELEGRAM_PROXY") != "socks5://stale:1080"
+
+    # A proxy key absent from the live environment is still gap-filled from the
+    # snapshot (the desktop backend process lacks the user's interactive shell env).
+    monkeypatch.setenv("DISCORD_PROXY", "socks5://discord-snapshot:1080")
+    gateway_windows._write_proxy_env_snapshot(str(hermes_home))
+    monkeypatch.delenv("DISCORD_PROXY", raising=False)
+    argv, cwd, env_overlay = gateway_windows._build_gateway_argv()
+    merged = {**os.environ, **env_overlay}
+    assert merged["TELEGRAM_PROXY"] == "socks5://current:1080"
+    assert merged["DISCORD_PROXY"] == "socks5://discord-snapshot:1080"
+
+
+def test_proxy_env_snapshot_roundtrip_filters_keys(monkeypatch, tmp_path):
+    """Snapshot write/load round-trips proxy vars and drops anything not in the
+    allowlist (issue #83683). Robust to pre-existing proxy env in the test
+    runner (HTTPS_PROXY etc.)."""
+    hermes_home = tmp_path / "hermes-home"
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    monkeypatch.setenv("HERMES_HOME", "should-not-be-snapshotted")
+    gateway_windows._write_proxy_env_snapshot(str(hermes_home))
+    loaded = gateway_windows._load_proxy_env_snapshot(str(hermes_home))
+    # The user proxy is captured...
+    assert loaded.get("TELEGRAM_PROXY") == "socks5://127.0.0.1:1080"
+    # ...and only allowlisted keys survive (HERMES_HOME must be dropped).
+    assert "HERMES_HOME" not in loaded
+    assert all(k in gateway_windows.GATEWAY_PROXY_ENV_VARS for k in loaded)
+    # Missing file -> empty, never raises.
+    assert gateway_windows._load_proxy_env_snapshot(str(tmp_path / "nope")) == {}
 
 
 class TestStableWindowsGatewayWorkingDir:
