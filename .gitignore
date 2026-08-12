@@ -189,6 +189,7 @@ apps/desktop/demo/
 # the first line of defence and cannot stop `git add -f` at all — the
 # infographic-check CI job is what actually enforces this.
 infographic/
+.coverage
 infographics/
 infograficos/
 infografico/

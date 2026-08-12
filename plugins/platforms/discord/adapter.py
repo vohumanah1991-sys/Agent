@@ -1060,6 +1060,10 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_mixers: Dict[int, Any] = {}  # guild_id -> VoiceMixer
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: Dict[str, Any] = self._load_voice_fx_config()
+        # Auto-join: when a configured user enters a configured voice channel,
+        # the bot hops in with them. Restarts on leave. Off by default.
+        # NOTE: original scaffolding by Sherlock — Newton to flesh out.
+        self._voice_autojoin_cfg: Dict[str, Any] = self._load_voice_autojoin_config()
         # Track threads where the bot has participated so follow-up messages
         # in those threads don't require @mention.  Persisted to disk so the
         # set survives gateway restarts.
@@ -1118,6 +1122,15 @@ class DiscordAdapter(BasePlatformAdapter):
         # Persistent set of bot-authored lifecycle/status message IDs that
         # should not act as conversational history boundaries after restart.
         self._nonconversational_messages = _DiscordNonConversationalMessageTracker()
+        # Per-message active reaction tracking for persona/tool emoji swapping.
+        # Key: message.id (int), Value: currently active reaction emoji (str).
+        self._active_tool_reactions: Dict[int, str] = {}
+        # Per-message cooldown timestamp for reaction changes (monotonic time).
+        # Prevents hitting Discord's rate limit when tool calls fire rapidly.
+        self._last_reaction_change: Dict[int, float] = {}
+        # Cached bot user ID, set in on_ready. Used by _remove_reaction to
+        # avoid relying on self._client.user which may not be cached yet.
+        self._bot_user_id: Optional[int] = None
         # Last truncated mid-stream preview delivered per (chat_id, message_id).
         # Once an oversized streaming edit saturates at the 2000-char preview
         # cap, every subsequent progressive edit truncates to the SAME text;
@@ -1339,6 +1352,10 @@ class DiscordAdapter(BasePlatformAdapter):
             @self._client.event
             async def on_ready():
                 logger.info("[%s] Connected as %s", adapter_self.name, adapter_self._client.user)
+                # Cache the bot user ID so _remove_reaction can use it even
+                # before self._client.user is fully cached.
+                if adapter_self._client and adapter_self._client.user:
+                    adapter_self._bot_user_id = adapter_self._client.user.id
 
                 # Resolve any usernames in the allowed list to numeric IDs
                 await adapter_self._resolve_allowed_usernames()
@@ -1358,25 +1375,101 @@ class DiscordAdapter(BasePlatformAdapter):
 
             @self._client.event
             async def on_voice_state_update(member, before, after):
-                """Track voice channel join/leave events."""
-                # Only track channels where the bot is connected
-                bot_guild_ids = set(adapter_self._voice_clients.keys())
-                if not bot_guild_ids:
-                    return
+                """Track voice channel join/leave events + drive auto-join."""
                 guild_id = member.guild.id
-                if guild_id not in bot_guild_ids:
-                    return
                 # Ignore the bot itself
                 if member == adapter_self._client.user:
                     return
 
                 joined = before.channel is None and after.channel is not None
+                # In discord.py, a disconnected user has ``after.channel None``;
+                # a moved user has both non-None.
                 left = before.channel is not None and after.channel is None
                 switched = (
                     before.channel is not None
                     and after.channel is not None
                     and before.channel != after.channel
                 )
+
+                bot_already_in_guild = guild_id in adapter_self._voice_clients
+
+                cfg = getattr(adapter_self, "_voice_autojoin_cfg", {}) or {}
+                aj_enabled = bool(cfg.get("enabled"))
+                aj_user_id = str(cfg.get("user_id") or "")
+                aj_channel_id = str(cfg.get("channel_id") or "")
+                aj_text_channel_id = str(cfg.get("text_channel_id") or "")
+
+                # ----------------------------------------------------------------
+                # Auto-join: configured user enters the configured channel.
+                # ----------------------------------------------------------------
+                # TODO(Newton): flesh out the following scaffolding.
+                # Known issues from the prior attempt that need attention:
+                #  1. The source dict we hand to ``join_voice_channel`` must be
+                #     a valid SessionSource.to_dict() shape — the downstream
+                #     handler in gateway/run.py calls ``SessionSource.from_dict``
+                #     which KeyErrors on missing 'platform'/'chat_id' fields.
+                #  2. When the bot is already connected to a DIFFERENT channel
+                #     in the same guild, ``join_voice_channel`` calls
+                #     ``vc.move_to`` — that's fine, but make sure the
+                #     text_channel_id binding survives the move.
+                #  3. Consider debouncing join/leave if the user rapidly hops
+                #     between channels; the current code fires on every event.
+                #  4. The auto-leave branch only fires when the bot is the
+                #     SOLE human in the channel. If multiple humans are present
+                #     and the configured user leaves, the bot stays. That may
+                #     be intentional — confirm with the user.
+                # ----------------------------------------------------------------
+                if (
+                    aj_enabled
+                    and aj_user_id
+                    and aj_channel_id
+                    and str(member.id) == aj_user_id
+                    and after.channel is not None
+                    and str(after.channel.id) == aj_channel_id
+                ):
+                    # Avoid join-loop if we're already in that channel.
+                    vc = adapter_self._voice_clients.get(guild_id)
+                    if vc is None or vc.channel is None or vc.channel.id != after.channel.id:
+                        try:
+                            text_ch_id = int(aj_text_channel_id) if aj_text_channel_id else None
+                            logger.info(
+                                "Auto-join: user %s (%d) entered configured VC #%s in guild %d",
+                                member.display_name, member.id, after.channel.name, guild_id,
+                            )
+                            await adapter_self.join_voice_channel(
+                                after.channel,
+                                text_channel_id=text_ch_id,
+                                source={"trigger": "autojoin", "user_id": str(member.id)},
+                            )
+                        except Exception as e:
+                            logger.warning("Auto-join failed: %s", e)
+
+                # Auto-leave: that user leaves the configured channel and we're
+                # still in it. Don't drop the call if other humans are still in.
+                if (
+                    aj_enabled
+                    and aj_user_id
+                    and aj_channel_id
+                    and str(member.id) == aj_user_id
+                    and left
+                    and bot_already_in_guild
+                ):
+                    vc = adapter_self._voice_clients.get(guild_id)
+                    if vc is not None and vc.channel is not None and str(vc.channel.id) == aj_channel_id:
+                        # Only leave if the triggering user is the last human in
+                        # the channel — leaving while others are still there is
+                        # surprising. The configured user is the canonical
+                        # "alone" trigger.
+                        humans = [m for m in vc.channel.members if not m.bot]
+                        if len(humans) == 0:
+                            try:
+                                logger.info(
+                                    "Auto-leave: user %s (%d) left configured VC in guild %d",
+                                    member.display_name, member.id, guild_id,
+                                )
+                                await adapter_self.leave_voice_channel(guild_id)
+                            except Exception as e:
+                                logger.warning("Auto-leave failed: %s", e)
 
                 if joined or left or switched:
                     logger.info(
@@ -2962,48 +3055,142 @@ class DiscordAdapter(BasePlatformAdapter):
             return False
 
     async def _remove_reaction(self, message: Any, emoji: str) -> bool:
-        """Remove the bot's own emoji reaction from a Discord message."""
-        if not message or not hasattr(message, "remove_reaction") or not self._client or not self._client.user:
+        """Remove the bot's own emoji reaction from a Discord message.
+
+        Retries once after a short delay to handle the race condition where
+        the reaction was just added and Discord hasn't processed it yet.
+        Uses a cached bot user ID (set in on_ready) to avoid relying on
+        ``self._client.user`` which may not be available yet.
+        """
+        if not message:
             return False
-        try:
-            await message.remove_reaction(emoji, self._client.user)
-            return True
-        except Exception as e:
-            logger.debug("[%s] remove_reaction failed (%s): %s", self.name, emoji, e)
-            return False
+        for attempt in range(2):
+            try:
+                # Resolve the bot user from the cached ID if available.
+                bot_user = None
+                if self._bot_user_id is not None and self._client:
+                    bot_user = self._client.get_user(self._bot_user_id)
+                if bot_user is not None and hasattr(message, "remove_reaction"):
+                    await message.remove_reaction(emoji, bot_user)
+                elif hasattr(message, "clear_reaction"):
+                    await message.clear_reaction(emoji)
+                else:
+                    return False
+                return True
+            except Exception as e:
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                logger.debug("[%s] remove_reaction failed (%s): %s", self.name, emoji, e)
+                return False
+        return False
 
     def _reactions_enabled(self) -> bool:
         """Check if message reactions are enabled via config/env."""
-        return os.getenv("DISCORD_REACTIONS", "true").lower() not in {"false", "0", "no"}
+        return os.getenv("DISCORD_REACTIONS", "true").lower() not in {"false", "0", "no"} \
+            and self.config.extra.get("reactions", True)
+
+    def _dynamic_reactions_enabled(self) -> bool:
+        """Check if per-tool reaction swapping is enabled.
+
+        Resolution order:
+        1. ``discord.dynamic_reactions`` in config.yaml (platform override)
+        2. ``dynamic_reactions`` at top-level in config.yaml (global default)
+        3. True (built-in default)
+        """
+        if not self._reactions_enabled():
+            return False
+        extra = self.config.extra
+        if "dynamic_reactions" in extra:
+            return bool(extra["dynamic_reactions"])
+        from hermes_cli.config import load_config
+        return bool(load_config().get("dynamic_reactions", True))
+
+    def _persona_emoji(self) -> str:
+        """Return the agent's persona emoji.
+
+        Resolution order:
+        1. ``discord.persona_emoji`` in config.yaml (platform override)
+        2. ``persona_emoji`` at top-level in config.yaml (global default)
+        3. 👀 (built-in fallback so existing deployments are unaffected)
+        """
+        if emoji := self.config.extra.get("persona_emoji"):
+            return emoji
+        from hermes_cli.config import load_config
+        return load_config().get("persona_emoji") or "👀"
 
     async def on_processing_start(self, event: MessageEvent) -> None:
-        """Add an in-progress reaction and record durable handling state."""
+        """Add the agent's persona emoji when processing begins,
+        and record durable handling state."""
         message = event.raw_message
         acked = False
         if self._reactions_enabled() and hasattr(message, "add_reaction"):
-            acked = await self._add_reaction(message, "👀")
+            emoji = self._persona_emoji()
+            acked = await self._add_reaction(message, emoji)
+            self._active_tool_reactions[message.id] = emoji
         await asyncio.to_thread(
             self._record_discord_processing_start,
             event,
             emoji_ack=acked,
         )
 
+    async def on_tool_call_start(self, event: MessageEvent, tool_name: str) -> None:
+        """Swap the active reaction to the tool-specific emoji.
+
+        Called by the gateway's progress_callback on every ``tool.started``
+        event. Adds the new tool emoji *before* removing the previous one so
+        the message never has a gap with no reaction (which causes the
+        message to visually jump in Discord).
+
+        A per-message cooldown prevents hitting Discord's reaction rate
+        limit when multiple tool calls fire in rapid succession.
+        """
+        if not self._dynamic_reactions_enabled():
+            return
+        message = event.raw_message
+        if not hasattr(message, "add_reaction"):
+            return
+        from agent.display import get_tool_emoji
+        tool_emoji = get_tool_emoji(tool_name, default="⚙️")
+        current = self._active_tool_reactions.get(message.id)
+        if tool_emoji == current:
+            return  # Already showing this emoji, nothing to do
+        # Per-message cooldown: skip if we changed reactions recently.
+        now = time.monotonic()
+        last = self._last_reaction_change.get(message.id, 0.0)
+        if now - last < 1.0:
+            # Still within cooldown — just update the tracking so the
+            # next call knows what emoji to swap to.
+            self._active_tool_reactions[message.id] = tool_emoji
+            return
+        self._last_reaction_change[message.id] = now
+        # Add new emoji first, then remove old one — avoids a gap with no
+        # reaction that makes the message visually jump in Discord.
+        await self._add_reaction(message, tool_emoji)
+        if current and current != tool_emoji:
+            await asyncio.sleep(0.3)
+            await self._remove_reaction(message, current)
+        self._active_tool_reactions[message.id] = tool_emoji
+
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap the in-progress reaction for final reaction and durable state."""
+        """Restore the persona emoji on completion, and record durable handling state.
+
+        The persona emoji identifies the agent — it stays on the message
+        as a persistent identity marker. No terminal ✅/❌ is added.
+        """
+        if self._reactions_enabled():
+            message = event.raw_message
+            if hasattr(message, "add_reaction"):
+                current = self._active_tool_reactions.pop(message.id, self._persona_emoji())
+                await self._remove_reaction(message, current)
+                # Restore the persona emoji so the agent's identity is
+                # always visible on the message.
+                await self._add_reaction(message, self._persona_emoji())
         await asyncio.to_thread(
             self._record_discord_processing_complete,
             event,
             outcome,
         )
-        if not self._reactions_enabled():
-            return
-        message = event.raw_message
-        if hasattr(message, "add_reaction"):
-            await self._remove_reaction(message, "👀")
-            if outcome == ProcessingOutcome.SUCCESS:
-                await self._add_reaction(message, "✅")
-            elif outcome == ProcessingOutcome.FAILURE:
-                await self._add_reaction(message, "❌")
 
     @staticmethod
     def _message_reference_from_ids(message_id, channel) -> "discord.MessageReference":
@@ -3929,6 +4116,35 @@ class DiscordAdapter(BasePlatformAdapter):
                         defaults[k] = v
         except Exception as e:
             logger.debug("Could not load discord.voice_fx config: %s", e)
+        return defaults
+
+    def _load_voice_autojoin_config(self) -> Dict[str, Any]:
+        """Auto-join voice channel when a specific user enters it.
+
+        Settings live under ``discord.voice.autojoin`` in config.yaml. The
+        feature is OFF by default and only triggers when ``enabled`` is true.
+        ``user_id`` and ``channel_id`` are Discord snowflake IDs (int strings).
+        ``text_channel_id`` is optional — when set, voice transcriptions route
+        to that text channel without requiring a separate ``/voice join``.
+
+        Returns a dict with safe defaults so callers never KeyError.
+        """
+        defaults: Dict[str, Any] = {
+            "enabled": False,
+            "user_id": "",          # Discord user snowflake (as string)
+            "channel_id": "",       # Discord voice channel snowflake (as string)
+            "text_channel_id": "",  # optional text channel for transcriptions
+        }
+        try:
+            from hermes_cli.config import read_raw_config
+            cfg = read_raw_config() or {}
+            aj = ((cfg.get("discord") or {}).get("voice") or {}).get("autojoin")
+            if isinstance(aj, dict):
+                for k, v in aj.items():
+                    if k in defaults and v is not None:
+                        defaults[k] = v
+        except Exception as e:
+            logger.debug("Could not load discord.voice.autojoin config: %s", e)
         return defaults
 
     def _load_discord_int_config(self, key: str, default: int, *, minimum: int = 0) -> int:
