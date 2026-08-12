@@ -1378,10 +1378,13 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
         )
         if matching_env is not None:
             return cached
-        # Environment was cleaned up or is stale -- preserve the old cwd in
-        # the session record before invalidating the wrapper.
+        # Environment was cleaned up or is stale. Preserve its cwd only for
+        # the raw task that created this wrapper. Collapsed shared keys such as
+        # ``default`` may be reused by another session whose own cwd override
+        # must not be overwritten by stale wrapper state.
+        cached_owner = vars(cached).get("_hermes_raw_task_id", task_id)
         old_cwd = getattr(cached, "cwd", None)
-        if old_cwd:
+        if old_cwd and cached_owner == raw_task_id:
             try:
                 from tools.terminal_tool import record_session_cwd
                 record_session_cwd(raw_task_id, old_cwd)
@@ -1466,6 +1469,7 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
         # a waiter can retire this environment for a new fingerprint and clear
         # the cache before this creator publishes its now-stale file wrapper.
         file_ops = ShellFileOperations(terminal_env)
+        setattr(file_ops, "_hermes_raw_task_id", raw_task_id)
         with _file_ops_lock:
             _file_ops_cache[task_id] = file_ops
     return file_ops
