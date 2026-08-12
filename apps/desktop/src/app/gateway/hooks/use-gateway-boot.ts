@@ -55,6 +55,13 @@ import { stashGatewaySurvivor, survivorIsStale, takeGatewaySurvivor } from './ga
 // original ~45s calibration.
 const RECONNECT_ESCALATE_AFTER_MS = 45_000
 
+// Boot-connect retries escalate on a failure COUNT, not elapsed time like the
+// post-boot loop above. The boot ladder below is deterministic (1/2/4/8/15s),
+// so six failures is a fixed clock of about 30s; the reason the post-boot loop
+// went time-based (full jitter makes attempt counts meaningless) does not
+// apply here.
+const BOOT_RETRY_ESCALATE_AFTER_FAILURES = 6
+
 interface GatewayBootOptions {
   beforeConnectionSwitch: () => void
   handleGatewayEvent: (event: RpcEvent) => void
@@ -94,6 +101,7 @@ export function useGatewayBoot({
 
   useEffect(() => {
     let cancelled = false
+    let bootGeneration = 0
     const desktop = window.hermesDesktop
 
     const publish = (next: HermesConnection | null) => {
@@ -262,27 +270,45 @@ export function useGatewayBoot({
     // session id against the wrong backend — the HUD then falls back to the
     // default profile's last session (#82285). The override wins over the
     // stored preference; absent, behavior is unchanged.
-    async function adoptPrimaryProfile() {
+    async function adoptPrimaryProfile(shouldCommit: () => boolean = () => true) {
       const override = windowProfileOverride()
 
       try {
         const profileKey = override ?? (await desktop.profile?.get?.())?.profile ?? ''
         const key = normalizeProfileKey(profileKey)
+
+        if (!shouldCommit()) {
+          return
+        }
+
         $activeGatewayProfile.set(key)
         setPrimaryGateway(gateway, key)
         void ensureGatewayForProfile(key)
       } catch {
+        if (!shouldCommit()) {
+          return
+        }
+
         $activeGatewayProfile.set(normalizeProfileKey(override))
       }
     }
 
     // Seed the working dir from the backend default on a fresh view (nothing
     // open yet). Shared by boot + soft switch.
-    async function seedDefaultCwd() {
+    async function seedDefaultCwd(shouldCommit: () => boolean = () => true) {
+      if (!shouldCommit()) {
+        return
+      }
+
       await ensureDefaultWorkspaceCwd()
+
+      if (!shouldCommit()) {
+        return
+      }
+
       const remoteDefault = await desktopDefaultCwd().catch(() => null)
 
-      if (remoteDefault?.cwd && !$activeSessionId.get() && !$currentCwd.get()) {
+      if (shouldCommit() && remoteDefault?.cwd && !$activeSessionId.get() && !$currentCwd.get()) {
         setCurrentCwd(remoteDefault.cwd)
         setCurrentBranch(remoteDefault.branch || '')
       }
@@ -295,12 +321,19 @@ export function useGatewayBoot({
         return
       }
 
+      bootGeneration += 1
       $gatewaySwitching.set(true)
       clearReconnectTimer()
       reconnectAttempt = 0
       reconnectFailingSince = null
       escalated = false
       reauthNotified = false
+      // A pending boot retry (scheduled while the app was still on its first
+      // gateway) must not fire into this new dial — its stale attempt/escalated
+      // counters belong to the gateway we're switching away from.
+      clearBootRetryTimer()
+      bootRetryAttempt = 0
+      bootEscalated = false
       callbacksRef.current.beforeConnectionSwitch()
       wipeSessionListsForGatewaySwitch()
 
@@ -498,22 +531,97 @@ export function useGatewayBoot({
       })
     })
 
+    // --- Boot-connect retry machinery -----------------------------------------
+    // A remote gateway (e.g. reached over Tailscale) may not have a route open
+    // yet at launch — that's a transient transport failure, not a reason to
+    // brick boot on the first try. Kept independent from the post-boot
+    // reconnect counters above: boot() hasn't set bootCompleted yet, so
+    // scheduleReconnect's own guards never fire during this phase.
+    let bootRetryTimer: ReturnType<typeof setTimeout> | null = null
+    let bootRetryAttempt = 0
+    // Raised once a retried boot crosses BOOT_RETRY_ESCALATE_AFTER_FAILURES, so
+    // the recovery overlay replaces the dead-end CONNECTING screen. Retries
+    // keep going after this — a later success still reaches completeDesktopBoot
+    // and clears the overlay, same as the post-boot reconnect escalation.
+    let bootEscalated = false
+
+    const clearBootRetryTimer = () => {
+      if (bootRetryTimer !== null) {
+        clearTimeout(bootRetryTimer)
+        bootRetryTimer = null
+      }
+    }
+
+    const bootIsStale = (gen: number) => gen !== bootGeneration || cancelled
+
+    const scheduleBootRetry = (gen: number) => {
+      if (bootIsStale(gen) || bootRetryTimer !== null || $gatewaySwitching.get()) {
+        return
+      }
+
+      // Deterministic 1s, 2s, 4s, 8s, capped-at-15s ladder. Unlike the
+      // post-boot reconnect loop it is not full-jittered: boot is a single
+      // client dialing once, not a fleet re-storming a restarted gateway.
+      const delay = Math.min(15_000, 1_000 * 2 ** Math.min(bootRetryAttempt, 4))
+      bootRetryAttempt += 1
+      bootRetryTimer = setTimeout(() => {
+        bootRetryTimer = null
+
+        // Re-check at fire time, not just at schedule time: a softSwitch (or
+        // unmount) can land in the gap between scheduling and firing. Without
+        // this, boot() re-enters while a switch is dialing — gateway.connect()
+        // short-circuits on the 'connecting' state without awaiting the new
+        // socket, so wsOpen would go true before that dial actually opens.
+        if (gen !== bootGeneration || cancelled || bootCompleted || $gatewaySwitching.get()) {
+          return
+        }
+
+        void boot()
+      }, delay)
+    }
+
     async function boot() {
+      const gen = ++bootGeneration
+      // Only the WS connect step (mint URL + open socket) is retry-eligible.
+      // desktop.getConnection() already ran its own wait/backoff in the main
+      // process (see waitForHermes above), so a failure there is terminal, not
+      // transient. Likewise a failure after the socket is open (profile/config/
+      // cwd fetches) keeps the original fail-fast behavior — only the "is the
+      // gateway reachable at all" step is what a not-yet-routed remote gateway
+      // actually hits.
+      let reachedConnectPhase = false
+      let wsOpen = false
+
       try {
         // A profile-pinned helper window (the HUD) dials its target profile's
         // backend directly — ensureBackend spawns/reuses it from the pool.
         // Everything else keeps dialing the primary.
         const conn = await desktop.getConnection(windowProfileOverride() ?? undefined)
 
-        if (cancelled) {
+        reachedConnectPhase = true
+
+        if (bootIsStale(gen)) {
           return
         }
 
-        setDesktopBootStep({
-          phase: 'renderer.gateway.connect',
-          message: translateNow('boot.steps.connectingGateway'),
-          progress: 95
-        })
+        // Skip the progress ping once the recovery overlay is up: applyDesktopBootProgress
+        // treats a step's implicit running:true as "boot is healthy again" and
+        // clears the error on the *next* ping — which would flicker the overlay
+        // away mid-retry, before this attempt even resolves. completeDesktopBoot()
+        // still fires unconditionally on an eventual success, so recovery isn't
+        // delayed by skipping this one.
+        if (!bootEscalated) {
+          setDesktopBootStep({
+            phase: 'renderer.gateway.connect',
+            message: translateNow('boot.steps.connectingGateway'),
+            progress: 95
+          })
+        }
+
+        if (bootIsStale(gen)) {
+          return
+        }
+
         publish(conn)
 
         // Seed the workspace BEFORE the gateway opens: every session-restore
@@ -535,18 +643,33 @@ export function useGatewayBoot({
         // connecting with a dead ticket. Auth rejection asks for sign-in;
         // connectivity failures remain retryable.
         const wsUrl = await resolveGatewayWsUrl(desktop, conn)
-        await gateway.connect(wsUrl)
 
-        if (cancelled) {
+        if (bootIsStale(gen)) {
           return
         }
+
+        await gateway.connect(wsUrl)
+
+        if (bootIsStale(gen)) {
+          return
+        }
+
+        wsOpen = true
 
         // Profile adoption must land first: refreshSessions scopes its fetch by
         // $profileScope ← $activeGatewayProfile. The remaining three fetches
         // (cwd seed, config, sessions) are independent REST calls — running
         // them serially added their sum to time-to-populated-sidebar when only
         // the max is needed.
-        await adoptPrimaryProfile()
+        if (bootIsStale(gen)) {
+          return
+        }
+
+        await adoptPrimaryProfile(() => !bootIsStale(gen))
+
+        if (bootIsStale(gen)) {
+          return
+        }
 
         setDesktopBootStep({
           phase: 'renderer.config',
@@ -554,36 +677,83 @@ export function useGatewayBoot({
           progress: 97
         })
 
+        const runStoreEffect = async (effect: () => Promise<void>) => {
+          if (bootIsStale(gen)) {
+            return
+          }
+
+          await effect()
+        }
+
         await Promise.all([
           // The pre-connect seed already applied the configured default; this
           // post-connect pass covers the remote backend default. Non-fatal: a
           // failed sync must not abort boot (the remembered cwd remains).
-          seedDefaultCwd().catch(err => console.warn('Failed to sync default workspace cwd post-connect', err)),
-          callbacksRef.current.refreshHermesConfig(),
+          runStoreEffect(() =>
+            seedDefaultCwd(() => !bootIsStale(gen)).catch(err =>
+              console.warn('Failed to sync default workspace cwd post-connect', err)
+            )
+          ),
+          runStoreEffect(() => callbacksRef.current.refreshHermesConfig()),
           // Session-list population is never boot-fatal. The gateway WS is
           // already open by this point — a failed sidebar fetch (transient
           // blip, or an endpoint the fallback couldn't cover) must leave the
           // app usable with an empty sidebar (the reconnect/turn refreshes
           // retry it), not brick boot behind the "Hermes couldn't start"
           // overlay. Matches the reconnect + softSwitch call sites.
-          callbacksRef.current.refreshSessions().catch(() => {
-            setSessionsLoading(false)
-          })
+          runStoreEffect(() =>
+            callbacksRef.current.refreshSessions().catch(() => {
+              if (!bootIsStale(gen)) {
+                setSessionsLoading(false)
+              }
+            })
+          )
         ])
 
-        if (cancelled) {
+        if (bootIsStale(gen)) {
           return
         }
 
         completeDesktopBoot()
         bootCompleted = true
       } catch (err) {
-        if (!cancelled) {
-          const message = err instanceof Error ? err.message : String(err)
-          failDesktopBoot(message)
-          notifyError(err, translateNow('boot.errors.desktopBootFailed'))
-          setSessionsLoading(false)
+        if (bootIsStale(gen)) {
+          return
         }
+
+        // Transport failure while dialing the gateway — a remote gateway (e.g.
+        // over Tailscale) may not have a route open yet. Retry with backoff
+        // instead of an immediate fatal. Two shapes still fall through to the
+        // fail-fast branch below, same split as the post-boot reconnect loop:
+        // a 4401 auth rejection (the case isGatewayReauthRequired()
+        // recognizes — signing in is the only fix) and any other handshake
+        // the gateway explicitly refused with a WS close code (wsCloseCode,
+        // e.g. a 4403 policy refusal) — the server already made a decision,
+        // so retrying is pointless either way.
+        const gatewayRefusedHandshake =
+          isGatewayReauthRequired(err) || typeof (err as { wsCloseCode?: unknown } | null)?.wsCloseCode === 'number'
+
+        if (reachedConnectPhase && !wsOpen && !gatewayRefusedHandshake) {
+          // bootRetryAttempt counts retries already SCHEDULED, and scheduleBootRetry()
+          // below is what increments it — so the failure being handled right now is not
+          // in the count yet. Add it, or the overlay appears one dial late.
+          if (bootRetryAttempt + 1 >= BOOT_RETRY_ESCALATE_AFTER_FAILURES && !bootEscalated) {
+            bootEscalated = true
+            const message = err instanceof Error ? err.message : String(err)
+            failDesktopBoot(message)
+            notifyError(err, translateNow('boot.errors.desktopBootFailed'))
+            setSessionsLoading(false)
+          }
+
+          scheduleBootRetry(gen)
+
+          return
+        }
+
+        const message = err instanceof Error ? err.message : String(err)
+        failDesktopBoot(message)
+        notifyError(err, translateNow('boot.errors.desktopBootFailed'))
+        setSessionsLoading(false)
       }
     }
 
@@ -628,6 +798,7 @@ export function useGatewayBoot({
       cancelled = true
       $gatewaySwitching.set(false)
       clearReconnectTimer()
+      clearBootRetryTimer()
       clearInterval(keepaliveTimer)
       offWorking()
       offAttention()
