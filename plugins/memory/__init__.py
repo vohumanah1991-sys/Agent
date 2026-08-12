@@ -26,6 +26,7 @@ import importlib.machinery
 import importlib.util
 import logging
 import sys
+import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
 from hermes_cli.config import cfg_get
@@ -37,6 +38,13 @@ _MEMORY_PLUGINS_DIR = Path(__file__).parent
 # Synthetic parent package for user-installed providers, so they don't
 # collide with bundled providers in sys.modules.
 _USER_NAMESPACE = "_hermes_user_memory"
+
+# ``module_from_spec`` sets ``__file__`` before the module body executes, so a
+# concurrent caller cannot use the cached module's ``__file__`` as a readiness
+# signal. Keep publication, execution, and provider extraction in one critical
+# section so every caller observes a fully initialized module. RLock preserves
+# same-thread import re-entry.
+_PROVIDER_LOAD_LOCK = threading.RLock()
 
 
 def _register_synthetic_package(name: str, search_locations: List[str]) -> None:
@@ -217,6 +225,12 @@ def load_memory_provider(name: str) -> Optional["MemoryProvider"]:
 
 
 def _load_provider_from_dir(provider_dir: Path) -> Optional["MemoryProvider"]:
+    """Thread-safe wrapper around the dynamic provider import transaction."""
+    with _PROVIDER_LOAD_LOCK:
+        return _load_provider_from_dir_unlocked(provider_dir)
+
+
+def _load_provider_from_dir_unlocked(provider_dir: Path) -> Optional["MemoryProvider"]:
     """Import a provider module and extract the MemoryProvider instance.
 
     The module must have either:
