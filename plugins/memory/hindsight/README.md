@@ -72,11 +72,27 @@ Config file: `~/.hermes/hindsight/config.json`
 | `recall_prefetch_method` | `recall` | Auto-recall method: `recall` (raw facts) or `reflect` (LLM synthesis) |
 | `recall_max_tokens` | `4096` | Maximum tokens for recall results |
 | `recall_max_input_chars` | `800` | Maximum input query length for auto-recall |
+| `recall_query_strategy` | `prefix` | Long-query composition: `prefix` keeps the legacy prefix-only cap; opt-in `head_tail` preserves both the start and trailing intent |
+| `recall_query_head_chars` | `200` | Characters reserved for the start of a truncated `head_tail` query; the rest of `recall_max_input_chars` comes from the end |
 | `recall_prompt_preamble` | — | Custom preamble for recalled memories in context |
 | `recall_tags` | — | Tags to filter when searching memories |
 | `recall_tags_match` | `any` | Tag matching mode: `any` / `all` / `any_strict` / `all_strict` |
 | `recall_types` | `observation` | Fact types surfaced by recall (both auto-recall and the `hindsight_recall` tool). Comma-separated string or JSON list. **Default narrowed to `observation` only** (see "Behavior change" below). Set to `observation,world,experience` to also include raw facts. |
 | `auto_recall` | `true` | Automatically recall memories before each turn |
+
+For prompts that put logs or background before the actual request, opt in to
+intent-preserving composition without raising the hard query cap:
+
+```json
+{
+  "recall_max_input_chars": 800,
+  "recall_query_strategy": "head_tail",
+  "recall_query_head_chars": 200
+}
+```
+
+Queries at or below the cap are unchanged. The default `prefix` strategy keeps
+existing behavior for backward compatibility.
 
 > **Behavior change — `recall_types` defaults to `observation` only.**
 >
