@@ -6478,11 +6478,53 @@ class BasePlatformAdapter(ABC):
                                     chat_id=event.source.chat_id,
                                     thread_id=getattr(event.source, "thread_id", None),
                                     content=text_content,
+                                    source_event_key=getattr(
+                                        event, "_continuity_event_key", None
+                                    ),
+                                    session_id=getattr(
+                                        event, "_continuity_session_id", None
+                                    ),
+                                    transcript_message_row_id=None,
+                                    profile_scope=str(
+                                        getattr(event.source, "profile", None)
+                                        or "default"
+                                    ),
+                                    owner_user_scope=str(
+                                        getattr(event.source, "user_id", "") or ""
+                                    ),
+                                    reply_anchor_message_id=_reply_anchor,
                                 )
                                 await asyncio.to_thread(mark_attempting, _obligation_id)
                         except Exception:
                             logger.debug("delivery ledger record failed", exc_info=True)
                             _obligation_id = None
+                    # Continuity journal: transition the accepted inbound
+                    # event to delivery_pending BEFORE the send (owner-guarded
+                    # CAS — only the claimant process generation can advance
+                    # its own event). Best-effort like the ledger above.
+                    _cont_key = getattr(event, "_continuity_event_key", None)
+                    _cont_owner = (
+                        getattr(event, "_continuity_owner_pid", None),
+                        getattr(event, "_continuity_owner_started_at", None),
+                    )
+                    _continuity_recorded = not (
+                        _cont_key and _cont_owner[0] is not None
+                    )
+                    if _cont_key and _cont_owner[0] is not None:
+                        try:
+                            from gateway import message_continuity as _mc
+
+                            await asyncio.to_thread(
+                                _mc.stage_delivery,
+                                _cont_key,
+                                owner_pid=int(_cont_owner[0]),
+                                owner_started_at=int(_cont_owner[1] or 0),
+                                obligation_id=_obligation_id or f"cont-{_cont_key[:12]}",
+                            )
+                        except Exception:
+                            logger.debug(
+                                "continuity stage_delivery failed", exc_info=True
+                            )
                     result = await delivery_adapter._send_with_retry(
                         chat_id=event.source.chat_id,
                         content=text_content,
@@ -6490,6 +6532,92 @@ class BasePlatformAdapter(ABC):
                         metadata=_final_thread_metadata,
                     )
                     _record_delivery(result)
+                    # Continuity completion: definitive ACK binds the returned
+                    # message id to the exact session/transcript and completes
+                    # the journaled event; a definitive failure completes it
+                    # too (the turn ran — the delivery ledger owns retry), so
+                    # the event never re-enters model replay. Success without
+                    # a message id is delivered-unbound, never restart-exact.
+                    if _cont_key and _cont_owner[0] is not None:
+                        try:
+                            from gateway import message_continuity as _mc
+
+                            if getattr(result, "success", False):
+                                if getattr(result, "message_id", None):
+                                    await asyncio.to_thread(
+                                        _mc.create_binding,
+                                        platform=str(
+                                            getattr(
+                                                event.source.platform, "value",
+                                                event.source.platform,
+                                            )
+                                        ),
+                                        chat_id=event.source.chat_id,
+                                        thread_id=getattr(
+                                            event.source, "thread_id", None
+                                        ),
+                                        platform_message_id=str(result.message_id),
+                                        profile_scope=str(
+                                            getattr(event.source, "profile", None)
+                                            or "default"
+                                        ),
+                                        owner_user_scope=str(
+                                            getattr(event.source, "user_id", "") or ""
+                                        ),
+                                        session_key=session_key,
+                                        session_id=getattr(
+                                            event, "_continuity_session_id", ""
+                                        )
+                                        or "",
+                                        transcript_message_row_id=None,
+                                        source_event_key=_cont_key,
+                                        delivery_kind="reply",
+                                        segment_index=0,
+                                        content_sha256=_mc._sha256(text_content)
+                                        if text_content
+                                        else None,
+                                        reply_anchor_message_id=getattr(
+                                            event, "reply_to_message_id", None
+                                        ),
+                                    )
+                                    _continuity_recorded = True
+                                else:
+                                    await asyncio.to_thread(
+                                        _mc.record_delivered_unbound,
+                                        platform=str(
+                                            getattr(
+                                                event.source.platform, "value",
+                                                event.source.platform,
+                                            )
+                                        ),
+                                        chat_id=event.source.chat_id,
+                                        thread_id=getattr(
+                                            event.source, "thread_id", None
+                                        ),
+                                        session_key=session_key,
+                                        session_id=getattr(
+                                            event, "_continuity_session_id", ""
+                                        )
+                                        or "",
+                                        source_event_key=_cont_key,
+                                    )
+                                    _continuity_recorded = True
+                            await asyncio.to_thread(
+                                _mc.complete_event,
+                                _cont_key,
+                                owner_pid=int(_cont_owner[0]),
+                                owner_started_at=int(_cont_owner[1] or 0),
+                            )
+                        except Exception:
+                            logger.debug(
+                                "continuity completion failed", exc_info=True
+                            )
+
+                    # Retire the delivery obligation only after a successful
+                    # provider ACK has a durable reply binding (or an explicit
+                    # delivered-unbound diagnostic). A crash/failure before
+                    # that point must leave the row recoverable rather than
+                    # creating a visible message with no continuity identity.
                     if _obligation_id is not None:
                         try:
                             from gateway.delivery_ledger import (
@@ -6498,7 +6626,10 @@ class BasePlatformAdapter(ABC):
                             )
 
                             if getattr(result, "success", False):
-                                await asyncio.to_thread(mark_delivered, _obligation_id)
+                                if _continuity_recorded:
+                                    await asyncio.to_thread(
+                                        mark_delivered, _obligation_id
+                                    )
                             else:
                                 await asyncio.to_thread(
                                     mark_failed,

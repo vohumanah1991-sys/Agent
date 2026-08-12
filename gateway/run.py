@@ -2549,6 +2549,11 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
 # between the guard check and actual agent creation.
 _AGENT_PENDING_SENTINEL = object()
 
+# Continuity journal lease for an in-flight inbound event.  Long enough to
+# cover a full agent turn; the startup recovery sweep only reclaims rows
+# whose owner process is dead, so an expired-but-alive lease is not stolen.
+_CONTINUITY_LEASE_SECONDS = 3600
+
 # Conversation-scoped per-session state registry (legacy contract).
 # The state itself now lives in ``SessionState.conversation`` (see
 # gateway/session_state.py) and boundaries clear it structurally via
@@ -10721,6 +10726,227 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
 
+    def _journal_inbound_event(
+        self, event: "MessageEvent", source, session_key: str
+    ) -> str:
+        """Durably journal and exclusively claim an accepted inbound event.
+
+        Called immediately before the agent turn starts.  Admits the event to
+        the continuity journal, CAS-claims it with this process's owner stamp,
+        and stashes the event key + owner generation on the event object so
+        the outbound delivery path can stage/complete it with the same owner.
+
+        Returns ``claimed`` when dispatch may proceed, ``bypass`` for internal
+        or already-replayed events, ``duplicate`` when another owner won the
+        durable CAS, and ``unavailable`` when journaling failed.  Never raises.
+        """
+        try:
+            if getattr(event, "internal", False):
+                return "bypass"
+            if getattr(event, "_hermes_journal_replay", False):
+                # Already replayed from the journal — do not re-admit.
+                return "bypass"
+            if getattr(event, "_continuity_event_key", None):
+                return "bypass"
+            from gateway import message_continuity as _mc
+
+            profile_scope = str(getattr(source, "profile", None) or "default")
+            sender_scope = str(getattr(source, "user_id", "") or "")
+            key, _inserted = _mc.admit_event(
+                event,
+                session_key=session_key,
+                profile_scope=profile_scope,
+                sender_scope=sender_scope,
+                unrecoverable_no_message_id=not getattr(event, "message_id", None),
+            )
+            owner_pid, owner_started_at = _mc._owner_stamp()
+            claimed = _mc.claim_event(
+                key,
+                owner_pid=owner_pid,
+                owner_started_at=owner_started_at,
+                lease_expires_at=time.time() + _CONTINUITY_LEASE_SECONDS,
+            )
+            if not claimed:
+                row = _mc.get_event(key)
+                if row is not None and row["state"] == "unrecoverable":
+                    logger.warning(
+                        "continuity event is not restart-recoverable: event=%s",
+                        key[:8],
+                    )
+                    return "unavailable"
+                logger.info(
+                    "continuity duplicate suppressed before dispatch: event=%s",
+                    key[:8],
+                )
+                return "duplicate"
+            setattr(event, "_continuity_event_key", key)
+            setattr(event, "_continuity_owner_pid", owner_pid)
+            setattr(event, "_continuity_owner_started_at", owner_started_at)
+            return "claimed"
+        except Exception:
+            logger.warning(
+                "continuity journal unavailable; refusing unsafe inbound dispatch",
+                exc_info=True,
+            )
+            return "unavailable"
+
+    async def _resolve_continuity_reply(
+        self, event: "MessageEvent", source
+    ) -> None:
+        """Resolve a reply-to-own-message against the durable outbound binding.
+
+        Best-effort, never raises, never attaches foreign context:
+
+        - No reply target or not our own message -> no-op.
+        - Binding resolves (exact platform/chat/thread/message-id and
+          owner/profile scope) -> stash ``_continuity_reply_binding`` on the
+          event; if the inbound source lost its thread (lobby-shaped reply),
+          restore the bound thread so the reply joins the seeded session.
+        - Binding mismatch/absent -> the module records a scoped
+          ``reply-binding-mismatch`` diagnostic; the reply keeps its natural
+          session (fail closed).
+        """
+        try:
+            reply_id = getattr(event, "reply_to_message_id", None)
+            if not reply_id or not getattr(event, "reply_to_is_own_message", False):
+                return
+            from gateway import message_continuity as _mc
+
+            platform_value = str(
+                getattr(getattr(source, "platform", None), "value", "local")
+            )
+            profile_scope = str(getattr(source, "profile", None) or "default")
+            owner_scope = str(getattr(source, "user_id", "") or "")
+            bound = _mc.resolve_binding(
+                platform=platform_value,
+                chat_id=str(getattr(source, "chat_id", "") or ""),
+                thread_id=getattr(source, "thread_id", None),
+                platform_message_id=str(reply_id),
+                owner_user_scope=owner_scope,
+                profile_scope=profile_scope,
+            )
+            if bound is None:
+                logger.info(
+                    "continuity reply-binding mismatch (fail closed): "
+                    "platform=%s chat=%s reply_id=%s owner=%s",
+                    platform_value, getattr(source, "chat_id", ""), reply_id,
+                    owner_scope,
+                )
+                return
+            setattr(event, "_continuity_reply_binding", dict(bound))
+            bound_thread = str(bound["thread_id"] or "") if bound["thread_id"] else ""
+            if bound_thread and not getattr(source, "thread_id", None):
+                restored = dataclasses.replace(source, thread_id=bound_thread)
+                try:
+                    event.source = restored
+                except Exception:
+                    pass
+                logger.info(
+                    "continuity reply restored bound thread %s for reply %s",
+                    bound_thread, reply_id,
+                )
+        except Exception:
+            logger.debug("continuity reply resolution failed", exc_info=True)
+
+    async def _replay_continuity_events(self) -> int:
+        """Replay journaled inbound events from a previous (dead) gateway process.
+
+        Runs at startup AFTER ``_redeliver_pending_obligations`` and BEFORE
+        ``_schedule_resume_pending_sessions``: accepted-but-unfinished events
+        are replayed with their exact durable payload (never a blank synthetic
+        turn).  Authorization is re-checked per row (authorization-scoped
+        replay); events whose owner is no longer authorized stay in the
+        journal.  The sweep CAS-claims each row with this process's owner
+        stamp, so every later owner-sensitive transition uses the new owner.
+        """
+        try:
+            from gateway import message_continuity as _mc
+        except Exception:
+            return 0
+        _deliverable = {getattr(p, "value", str(p)) for p in self.adapters}
+        if not _deliverable:
+            return 0
+
+        def _authorized(row) -> bool:
+            try:
+                import json as _json
+
+                payload = _json.loads(row.get("payload_json") or "{}")
+                source = _mc.deserialize_event(payload).source
+                return self._is_user_authorized(source)
+            except Exception:
+                return False
+
+        try:
+            claimed = await asyncio.to_thread(
+                _mc.sweep_recoverable,
+                None,
+                deliverable_platforms=_deliverable,
+                authorizer=_authorized,
+            )
+        except Exception:
+            logger.debug("continuity sweep failed at startup", exc_info=True)
+            return 0
+        if not claimed:
+            return 0
+
+        replayed = 0
+        for row in claimed:
+            try:
+                event = _mc.replay_payload(row["event_key"])
+                # This IS the startup restore pass: mark the event so
+                # _handle_message's restore gate does not queue it again
+                # (internal events bypass that gate; replays carry the same
+                # "already in restore" marker the drain path sets).
+                try:
+                    setattr(event, "_hermes_startup_restore_replay", True)
+                except Exception:
+                    pass
+                # Re-stamp the continuity identity + owner generation so the
+                # outbound path can stage/complete THIS process's claim.  The
+                # sweep claimed the row with the current owner stamp; the
+                # replayed event must carry the same stamp or every later
+                # owner-sensitive transition would fail the CAS.
+                try:
+                    _owner_pid, _owner_started = _mc._owner_stamp()
+                    setattr(event, "_continuity_event_key", row["event_key"])
+                    setattr(event, "_continuity_owner_pid", _owner_pid)
+                    setattr(event, "_continuity_owner_started_at", _owner_started)
+                except Exception:
+                    pass
+                source = event.source
+                adapter = self._adapter_for_source(source)
+                if adapter is None:
+                    continue
+                session_key = self._session_key_for_source(source)
+                # Claim the session slot synchronously before spawning, same
+                # as the legacy resume path, so no duplicate agent can start.
+                _resume_state = self._session_state(session_key)
+                _resume_state.turn.agent = _AGENT_PENDING_SENTINEL
+                _resume_state.turn.started_ts = time.time()
+                self._persist_active_agents()
+                task = asyncio.create_task(
+                    self._run_startup_resume_event(adapter, event, session_key)
+                )
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
+                if getattr(self, "_startup_restore_in_progress", False):
+                    tasks = getattr(self, "_startup_restore_tasks", None)
+                    if tasks is None:
+                        tasks = []
+                        self._startup_restore_tasks = tasks
+                    tasks.append(task)
+                replayed += 1
+            except Exception:
+                logger.debug(
+                    "continuity replay dispatch failed for %s",
+                    row.get("event_key"),
+                    exc_info=True,
+                )
+        if replayed:
+            logger.info("Replayed %d journaled inbound event(s) after startup", replayed)
+        return replayed
+
     async def _redeliver_pending_obligations(self) -> int:
         """Redeliver final responses recorded in the delivery ledger by a
         previous (now dead) gateway process.
@@ -10798,6 +11024,67 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 result = None
             try:
                 if result is not None and getattr(result, "success", False):
+                    if not getattr(result, "message_id", None):
+                        # A provider may accept a visible message without
+                        # returning its stable identity. Recovery cannot bind
+                        # replies to that message, so retiring the obligation
+                        # would make the continuity loss permanent. Preserve
+                        # it as an ambiguous failure: the next dead-owner
+                        # recovery carries RECOVERED_MARKER, and resume state
+                        # remains pending until a bindable ACK is obtained.
+                        await asyncio.to_thread(
+                            mark_failed,
+                            row["obligation_id"],
+                            "redelivery accepted without stable message id",
+                        )
+                        logger.warning(
+                            "obligation %s: redelivery ACK omitted message id; "
+                            "leaving recoverable",
+                            row["obligation_id"],
+                        )
+                        continue
+                    continuity_recorded = not row.get("source_event_key")
+                    if row.get("source_event_key"):
+                        try:
+                            from gateway import message_continuity as _mc
+
+                            await asyncio.to_thread(
+                                _mc.create_binding,
+                                platform=row["platform"],
+                                chat_id=row["chat_id"],
+                                thread_id=row.get("thread_id"),
+                                platform_message_id=str(result.message_id),
+                                profile_scope=str(
+                                    row.get("profile_scope") or "default"
+                                ),
+                                owner_user_scope=str(
+                                    row.get("owner_user_scope") or ""
+                                ),
+                                session_key=str(row.get("session_key") or ""),
+                                session_id=str(row.get("session_id") or ""),
+                                transcript_message_row_id=row.get(
+                                    "transcript_message_row_id"
+                                ),
+                                source_event_key=row.get("source_event_key"),
+                                delivery_kind="recovered_reply",
+                                segment_index=0,
+                                content_sha256=_mc._sha256(row["content"]),
+                                reply_anchor_message_id=row.get(
+                                    "reply_anchor_message_id"
+                                ),
+                            )
+                            continuity_recorded = True
+                        except Exception:
+                            logger.exception(
+                                "obligation %s: redelivery continuity binding failed",
+                                row["obligation_id"],
+                            )
+                    if not continuity_recorded:
+                        # The platform accepted a visible message, but without
+                        # its durable reply binding it is not safe to retire the
+                        # obligation. Leave it claimed so a later restart can
+                        # recover it with the explicit duplicate marker.
+                        continue
                     await asyncio.to_thread(mark_delivered, row["obligation_id"])
                     redelivered += 1
                     logger.info(
@@ -10932,37 +11219,50 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 continue
 
-            # Claim the session slot *before* spawning the task so that an
-            # inbound message arriving between task creation and the task's
-            # first await (where _process_message_background sets the real
-            # sentinel) sees the slot as occupied and queues behind it
-            # instead of spinning up a duplicate AIAgent (#45456).
-            _resume_state = self._session_state(entry.session_key)
-            _resume_state.turn.agent = _AGENT_PENDING_SENTINEL
-            _resume_state.turn.started_ts = time.time()
-            self._persist_active_agents()
+            # A legacy interactive resume marker does not contain the accepted
+            # inbound event.  Inventing an empty event here used to submit a
+            # blank user turn after restart.  Journal-backed events are replayed
+            # separately from their durable payload; legacy interactive
+            # sessions must wait for the next real user message.
+            if getattr(adapter, "interactive_resume", True):
+                logger.warning(
+                    "legacy-resume-unrecoverable: waiting for a real inbound "
+                    "message for session %s",
+                    entry.session_key,
+                )
+                continue
 
-            # Empty-text internal event — the _is_resume_pending branch in
-            # _handle_message_with_agent prepends the proper reason-aware
-            # system note before the turn runs.
-            event = MessageEvent(
-                text="",
-                message_type=MessageType.TEXT,
-                source=source,
-                internal=True,
+            # Journal-backed session: the continuity sweep (run before this
+            # scheduler at startup) owns replay of the accepted event.  Skip
+            # the synthesized turn so the same session never gets two turns
+            # (one exact journal replay, one empty synthetic event).
+            try:
+                from gateway import message_continuity as _cont
+
+                _active = _cont.find_active_event(entry.session_key)
+                if _active is not None:
+                    logger.debug(
+                        "Skipping synthesized resume for %s: journaled event "
+                        "already replayed by the continuity sweep",
+                        entry.session_key,
+                    )
+                    continue
+            except Exception:
+                logger.debug(
+                    "continuity journal check failed for %s",
+                    entry.session_key, exc_info=True,
+                )
+
+            # No journal row means there is no exact accepted event to replay.
+            # This applies to non-interactive adapters too: an empty synthetic
+            # event is still a fabricated user turn and can make the model act
+            # twice. Preserve the marker and wait for a real inbound event.
+            logger.warning(
+                "legacy-resume-unrecoverable: no durable inbound payload for "
+                "session %s; leaving resume marker pending",
+                entry.session_key,
             )
-            task = asyncio.create_task(
-                self._run_startup_resume_event(adapter, event, entry.session_key)
-            )
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-            if getattr(self, "_startup_restore_in_progress", False):
-                tasks = getattr(self, "_startup_restore_tasks", None)
-                if tasks is None:
-                    tasks = []
-                    self._startup_restore_tasks = tasks
-                tasks.append(task)
-            scheduled += 1
+            continue
         if scheduled:
             logger.info(
                 "Scheduled auto-resume for %d restart-interrupted session(s)",
@@ -11872,6 +12172,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # that session) is strictly cheaper and more correct than re-running
         # the whole turn.
         await self._redeliver_pending_obligations()
+        # Continuity journal replay: accepted-but-unfinished inbound events
+        # from the previous (dead) process are replayed with their exact
+        # durable payload. Runs BEFORE the legacy resume scheduler so the
+        # scheduler can skip sessions whose event is journal-backed (the
+        # sweep owns those turns and must not double-resume them).
+        try:
+            await self._replay_continuity_events()
+        except Exception:
+            logger.debug("continuity replay failed at startup", exc_info=True)
         self._schedule_resume_pending_sessions()
         await self._finish_startup_restore()
 
@@ -14896,6 +15205,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """
         source = event.source
 
+        # Keep a handle on the ORIGINAL inbound event object: the
+        # pre_gateway_dispatch hook may replace ``event`` via
+        # dataclasses.replace (rewrite action), but the adapter's delivery
+        # path keeps the original object.  Continuity attrs stashed on the
+        # replaced event must be mirrored back so outbound ACK binding sees
+        # them (otherwise a rewritten turn would lose its journal identity
+        # and could be replayed as a duplicate after restart).
+        _original_inbound_event = event
+
         # 🔴 Cross-session leak guard. This handler runs inside a per-message
         # asyncio task created via create_task(), which snapshots the spawning
         # context with copy_context(). If a *concurrent* message had already
@@ -16347,6 +16665,41 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._persist_active_agents()
         _run_generation = self._begin_session_run_generation(_quick_key)
 
+        # Continuity journal: durably record the accepted inbound event BEFORE
+        # the agent turn runs so a crash mid-turn can replay the exact event
+        # after restart (authorization-scoped replay). Journal failure and a
+        # lost durable claim both fail closed before model dispatch. The owner stamp
+        # stashed on the event is the one every later owner-sensitive
+        # transition (model-commit, delivery staging, completion) must match.
+        _journal_status = self._journal_inbound_event(event, source, _quick_key)
+        if _journal_status not in ("claimed", "bypass"):
+            # The session slot was claimed before journaling to close the
+            # in-process admission race. Release it immediately when durable
+            # admission says this process must not dispatch.
+            self._release_running_agent_state(_quick_key)
+            self._release_turn_lease(_quick_key, _run_generation)
+            if _journal_status == "unavailable":
+                return (
+                    "⚠️ I couldn't safely record this message for restart "
+                    "recovery, so I did not process it. Please resend shortly."
+                )
+            return None
+        # Mirror continuity identity back onto the ORIGINAL event object when
+        # a plugin rewrite replaced it — the adapter's outbound path reads
+        # these attrs from the object it passed in.
+        if _original_inbound_event is not event:
+            for _attr in (
+                "_continuity_event_key",
+                "_continuity_owner_pid",
+                "_continuity_owner_started_at",
+                "_continuity_session_id",
+            ):
+                try:
+                    if hasattr(event, _attr):
+                        setattr(_original_inbound_event, _attr, getattr(event, _attr))
+                except Exception:
+                    pass
+
         try:
             try:
                 _agent_result = await self._handle_message_with_agent(
@@ -16384,6 +16737,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # judge would almost always say "continue" and we'd loop
                 # on error. Let the user drive the next turn.
                 if _final_text.strip():
+                    # Continuity: the model produced a committed response for
+                    # the journaled event.  Owner-guarded transition — only
+                    # the claiming process generation may advance the event
+                    # (a stale worker's stamp fails the CAS).  Row ids are
+                    # unknown here; the schema columns are nullable and the
+                    # outbound binding carries the real transcript handle.
+                    _cont_key = getattr(event, "_continuity_event_key", None)
+                    _cont_pid = getattr(event, "_continuity_owner_pid", None)
+                    _cont_started = getattr(event, "_continuity_owner_started_at", None)
+                    if _cont_key and _cont_pid is not None:
+                        try:
+                            from gateway import message_continuity as _mc
+
+                            _mc.mark_model_committed(
+                                _cont_key,
+                                owner_pid=int(_cont_pid),
+                                owner_started_at=int(_cont_started or 0),
+                                transcript_user_row_id=None,
+                                transcript_assistant_row_id=None,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "continuity model-commit failed", exc_info=True
+                            )
                     try:
                         session_entry = await self.async_session_store.get_or_create_session(source)
                     except Exception:
@@ -16396,6 +16773,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         )
             except Exception as _goal_exc:
                 logger.debug("goal continuation hook failed: %s", _goal_exc)
+            # Second mirror pass: _handle_message_with_agent stashed
+            # _continuity_session_id after the journal — carry it back to the
+            # original object the adapter still holds for outbound binding.
+            if _original_inbound_event is not event:
+                for _attr in (
+                    "_continuity_session_id",
+                    "_continuity_reply_binding",
+                ):
+                    try:
+                        if hasattr(event, _attr):
+                            setattr(
+                                _original_inbound_event, _attr, getattr(event, _attr)
+                            )
+                    except Exception:
+                        pass
             return _agent_result
         finally:
             # MoA one-shot restore must run on EVERY exit path, not just
@@ -17051,8 +17443,24 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             except Exception:
                 pass
 
+        # Continuity reply-resolution: a reply to one of our own visible
+        # messages must resolve against the durable outbound binding (exact
+        # platform/chat/thread/message-id + owner/profile scope).  On a
+        # resolved binding whose thread is absent from the inbound source
+        # (lobby-shaped reply), restore the bound thread so the reply joins
+        # the seeded session instead of opening a foreign empty one.  On a
+        # mismatch the module records a scoped diagnostic and the reply stays
+        # in its natural session — fail closed, never foreign context.
+        await self._resolve_continuity_reply(event, source)
+
         session_entry = await self.async_session_store.get_or_create_session(source)
         session_key = session_entry.session_key
+        # Stash the resolved session id so the outbound delivery path can bind
+        # the ACKed message to the exact session/transcript (continuity).
+        try:
+            setattr(event, "_continuity_session_id", session_entry.session_id)
+        except Exception:
+            pass
         pinned_session_id = str(
             (getattr(event, "metadata", None) or {}).get("gateway_session_id") or ""
         ).strip()

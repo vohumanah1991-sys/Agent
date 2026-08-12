@@ -25,6 +25,9 @@ def _fresh_db(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    from gateway import message_continuity as mc
+
+    monkeypatch.setattr(mc, "_db_path", lambda: home / "state.db")
     yield
 
 
@@ -36,6 +39,12 @@ def _record(oid="ob-1", session_key="agent:main:slack:channel:C1", **kw):
         chat_id=kw.get("chat_id", "C1"),
         thread_id=kw.get("thread_id", "171.001"),
         content=kw.get("content", "the final answer"),
+        source_event_key=kw.get("source_event_key"),
+        session_id=kw.get("session_id"),
+        transcript_message_row_id=kw.get("transcript_message_row_id"),
+        profile_scope=kw.get("profile_scope"),
+        owner_user_scope=kw.get("owner_user_scope"),
+        reply_anchor_message_id=kw.get("reply_anchor_message_id"),
     )
 
 
@@ -198,6 +207,126 @@ class TestGatewayRedeliverySweep:
         sent = adapter.send.call_args.kwargs
         assert sent["content"].startswith(dl.RECOVERED_MARKER)
         assert sent["content"].endswith("the final answer")
+
+    @pytest.mark.asyncio
+    async def test_recovered_delivery_binds_reply_to_original_profile_session(self):
+        """A restart redelivery creates a new visible platform message. Its ACK
+        must be bound to the original session/profile before the obligation is
+        considered delivered, or replying to it silently loses continuity."""
+        from gateway import message_continuity as mc
+        from gateway.config import Platform
+
+        _record(
+            session_key="agent:main:telegram:dm:100:thread:900",
+            platform="telegram",
+            chat_id="100",
+            thread_id="900",
+            source_event_key="event-original",
+            session_id="sess-original",
+            transcript_message_row_id=42,
+            profile_scope="research",
+            owner_user_scope="u1",
+            reply_anchor_message_id="inbound-7",
+        )
+        _orphan("ob-1")
+        adapter = self._adapter()
+        adapter.send.return_value.message_id = "recovered-99"
+        runner = self._runner()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+
+        assert await runner._redeliver_pending_obligations() == 1
+
+        binding = mc.resolve_binding(
+            platform="telegram",
+            chat_id="100",
+            thread_id="900",
+            platform_message_id="recovered-99",
+            owner_user_scope="u1",
+            profile_scope="research",
+        )
+        assert binding is not None
+        assert binding["session_key"] == "agent:main:telegram:dm:100:thread:900"
+        assert binding["session_id"] == "sess-original"
+        assert binding["transcript_message_row_id"] == 42
+        assert binding["source_event_key"] == "event-original"
+        assert mc.resolve_binding(
+            platform="telegram",
+            chat_id="100",
+            thread_id="900",
+            platform_message_id="recovered-99",
+            owner_user_scope="u1",
+            profile_scope="default",
+        ) is None
+
+    @pytest.mark.asyncio
+    async def test_recovered_ack_stays_recoverable_when_binding_fails(self):
+        from gateway.config import Platform
+
+        _record(
+            session_key="agent:main:telegram:dm:100:thread:900",
+            platform="telegram",
+            chat_id="100",
+            thread_id="900",
+            source_event_key="event-original",
+            session_id="sess-original",
+            profile_scope="research",
+            owner_user_scope="u1",
+        )
+        _orphan("ob-1")
+        adapter = self._adapter()
+        adapter.send.return_value.message_id = "recovered-99"
+        runner = self._runner()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+
+        with patch(
+            "gateway.message_continuity.create_binding",
+            side_effect=RuntimeError("simulated binding crash"),
+        ):
+            assert await runner._redeliver_pending_obligations() == 0
+
+        assert _row("ob-1")["state"] == "pending"
+        runner._async_session_store.clear_resume_pending.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_recovered_ack_without_message_id_stays_recoverable(self):
+        """A visible recovery ACK without a stable provider message ID cannot
+        be reply-bound, so it must remain recoverable and the next retry must
+        carry the ambiguity marker instead of retiring the obligation."""
+        from gateway.config import Platform
+
+        _record(
+            session_key="agent:main:telegram:dm:100:thread:900",
+            platform="telegram",
+            chat_id="100",
+            thread_id="900",
+            source_event_key="event-original",
+            session_id="sess-original",
+            profile_scope="research",
+            owner_user_scope="u1",
+        )
+        _orphan("ob-1")
+        adapter = self._adapter()
+        adapter.send.return_value.message_id = None
+        runner = self._runner()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+
+        assert await runner._redeliver_pending_obligations() == 0
+        assert _row("ob-1")["state"] == "failed"
+        assert _row("ob-1")["attempts"] == 1
+        runner._async_session_store.clear_resume_pending.assert_not_awaited()
+
+        _orphan("ob-1")
+        adapter.send.reset_mock()
+        adapter.send.return_value.message_id = "recovered-100"
+
+        assert await runner._redeliver_pending_obligations() == 1
+        assert adapter.send.call_args.kwargs["content"].startswith(
+            dl.RECOVERED_MARKER
+        )
+        assert _row("ob-1")["state"] == "delivered"
+        runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
+            "agent:main:telegram:dm:100:thread:900"
+        )
 
     @pytest.mark.parametrize(
         ("send_success", "ledger_method"),

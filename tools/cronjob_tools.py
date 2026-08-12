@@ -329,6 +329,10 @@ def _origin_from_env() -> Optional[Dict[str, str]]:
             "chat_id": origin_chat_id,
             "chat_name": get_session_env("HERMES_SESSION_CHAT_NAME") or None,
             "thread_id": thread_id,
+            # Multiplexed gateways namespace sessions and continuity bindings by
+            # the profile that owned the scheduling turn. Preserve that owner so
+            # a later continuable delivery is seeded where its reply will route.
+            "profile": get_session_env("HERMES_SESSION_PROFILE") or None,
             # Captured so an opt-in delivery mirror (cron.mirror_delivery /
             # attach_to_session) can resolve the exact participant's session in
             # per-user-isolated group chats — parity with interactive

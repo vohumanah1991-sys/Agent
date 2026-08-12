@@ -110,6 +110,27 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             last_error TEXT
         )"""
     )
+    # Message-continuity metadata is additive so older binaries and rows remain
+    # readable.  Keep this migration here (rather than only in the continuity
+    # module) because delivery_ledger may be the first state.db client opened.
+    additive_columns = {
+        "source_event_key": "TEXT",
+        "session_id": "TEXT",
+        "transcript_message_row_id": "INTEGER",
+        "profile_scope": "TEXT",
+        "owner_user_scope": "TEXT",
+        "platform_message_id": "TEXT",
+        "reply_anchor_message_id": "TEXT",
+        "delivery_state": "TEXT",
+    }
+    existing = {
+        row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")
+    }
+    for name, column_type in additive_columns.items():
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE delivery_obligations ADD COLUMN {name} {column_type}"
+            )
 
 
 @contextmanager
@@ -193,6 +214,12 @@ def record_obligation(
     chat_id: str,
     thread_id: Optional[str],
     content: str,
+    source_event_key: Optional[str] = None,
+    session_id: Optional[str] = None,
+    transcript_message_row_id: Optional[int] = None,
+    profile_scope: Optional[str] = None,
+    owner_user_scope: Optional[str] = None,
+    reply_anchor_message_id: Optional[str] = None,
 ) -> None:
     """Record a final response as owed to the platform (state='pending')."""
     now = time.time()
@@ -202,11 +229,15 @@ def record_obligation(
             """INSERT OR REPLACE INTO delivery_obligations
                (obligation_id, session_key, platform, chat_id, thread_id,
                 content, state, attempts, created_at, updated_at,
-                owner_pid, owner_started_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)""",
+                owner_pid, owner_started_at, source_event_key, session_id,
+                transcript_message_row_id, profile_scope, owner_user_scope,
+                reply_anchor_message_id)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (obligation_id, session_key, platform, str(chat_id),
              str(thread_id) if thread_id else None, content, now, now,
-             pid, started),
+             pid, started, source_event_key, session_id,
+             transcript_message_row_id, profile_scope, owner_user_scope,
+             reply_anchor_message_id),
         )
     _prune()
 
@@ -261,12 +292,16 @@ def sweep_recoverable(
         rows = conn.execute(
             """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                       content, state, attempts, created_at,
-                      owner_pid, owner_started_at
+                      owner_pid, owner_started_at, source_event_key, session_id,
+                      transcript_message_row_id, profile_scope, owner_user_scope,
+                      reply_anchor_message_id
                FROM delivery_obligations
                WHERE state IN ('pending', 'attempting', 'failed')"""
         ).fetchall()
         for (oid, session_key, platform, chat_id, thread_id, content, state,
-             attempts, created_at, owner_pid, owner_started_at) in rows:
+             attempts, created_at, owner_pid, owner_started_at, source_event_key,
+             session_id, transcript_message_row_id, profile_scope,
+             owner_user_scope, reply_anchor_message_id) in rows:
             if _owner_alive(owner_pid, owner_started_at):
                 continue  # a live gateway still owns this row
             if attempts >= MAX_ATTEMPTS or (now - created_at) > STALE_AFTER_SECONDS:
@@ -298,6 +333,12 @@ def sweep_recoverable(
                     "chat_id": chat_id,
                     "thread_id": thread_id,
                     "content": content,
+                    "source_event_key": source_event_key,
+                    "session_id": session_id,
+                    "transcript_message_row_id": transcript_message_row_id,
+                    "profile_scope": profile_scope,
+                    "owner_user_scope": owner_user_scope,
+                    "reply_anchor_message_id": reply_anchor_message_id,
                     # pending = send never started, redeliver plainly;
                     # attempting/failed = ambiguous or rejected, carry marker.
                     "needs_marker": state != "pending",

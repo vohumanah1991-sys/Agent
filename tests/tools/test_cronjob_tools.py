@@ -459,6 +459,7 @@ class TestLocalDeliveryNotice:
             "HERMES_SESSION_CHAT_ID",
             "HERMES_SESSION_THREAD_ID",
             "HERMES_SESSION_CHAT_NAME",
+            "HERMES_SESSION_PROFILE",
         ):
             monkeypatch.delenv(var, raising=False)
         from gateway.session_context import clear_session_vars, set_session_vars
@@ -489,6 +490,25 @@ class TestLocalDeliveryNotice:
         )
         assert created["deliver"] == "origin"
         assert "local-only cron job" not in created["message"]
+
+    def test_gateway_origin_captures_multiplex_profile(self):
+        """A scheduled job keeps the profile that owns its source session."""
+        from cron.jobs import get_job
+        from gateway.session_context import set_session_vars
+
+        set_session_vars(
+            platform="telegram",
+            chat_id="999",
+            user_id="u1",
+            profile="research",
+        )
+        created = json.loads(
+            cronjob(action="create", prompt="x", schedule="every 2m")
+        )
+
+        stored = get_job(created["job_id"])
+        assert stored is not None
+        assert stored["origin"]["profile"] == "research"
 
 
 class TestValidateCronBaseUrl:

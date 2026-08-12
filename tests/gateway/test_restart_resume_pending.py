@@ -659,17 +659,17 @@ async def test_reconnect_reschedule_is_platform_scoped():
     scheduled = runner._schedule_resume_pending_sessions(platform=Platform.TELEGRAM)
     await asyncio.sleep(0)
 
-    # Only the telegram session is resumed; the discord session waits for its
-    # own reconnect.
-    assert scheduled == 1
-    adapter.handle_message.assert_awaited_once()
-    event = adapter.handle_message.await_args.args[0]
-    assert event.source == tg_source
+    # Legacy markers have no durable inbound body.  Reconnect must not invent a
+    # turn for either platform; each waits for a real inbound event.
+    assert scheduled == 0
+    adapter.handle_message.assert_not_awaited()
+    assert tg_entry.resume_pending is True
+    assert discord_entry.resume_pending is True
 
 
 @pytest.mark.asyncio
-async def test_startup_restore_waits_for_resume_before_draining_inbound():
-    """Queued inbound turns replay only after startup resume tasks finish."""
+async def test_startup_restore_drains_real_inbound_without_legacy_synthetic_turn():
+    """A real inbound turn drains normally when no journal-backed replay exists."""
     runner, adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
     runner._startup_restore_queue = []
@@ -690,14 +690,11 @@ async def test_startup_restore_waits_for_resume_before_draining_inbound():
     )
     runner.session_store._entries = {pending_entry.session_key: pending_entry}
 
-    resume_done = asyncio.Event()
     seen: list[str] = []
 
     async def fake_handle_message(event: MessageEvent) -> None:
         if event.internal:
             seen.append("resume-start")
-            task = asyncio.create_task(resume_done.wait())
-            adapter._session_tasks[pending_entry.session_key] = task
             return
         seen.append(f"inbound:{event.text}")
 
@@ -712,18 +709,13 @@ async def test_startup_restore_waits_for_resume_before_draining_inbound():
         source=source,
     )
     assert await runner._handle_message(inbound) is None
-    assert scheduled == 1
-    assert seen == ["resume-start"]
+    assert scheduled == 0
+    assert seen == []
     assert runner._startup_restore_queue == [inbound]
 
-    finish_task = asyncio.create_task(runner._finish_startup_restore())
-    await asyncio.sleep(0)
-    assert seen == ["resume-start"]
+    await runner._finish_startup_restore()
 
-    resume_done.set()
-    await finish_task
-
-    assert seen == ["resume-start", "inbound:hello"]
+    assert seen == ["inbound:hello"]
     assert runner._startup_restore_queue == []
     assert runner._startup_restore_in_progress is False
 
@@ -825,15 +817,8 @@ class TestStuckLoopEscalation:
 
 
 @pytest.mark.asyncio
-async def test_auto_resume_sets_sentinel_before_task_execution():
-    """Auto-resume must claim the session slot before the task starts.
-
-    Regression for #45456: between ``asyncio.create_task()`` and the task's
-    first await (where ``_process_message_background`` sets the real
-    sentinel), an inbound message could arrive and spin up a duplicate
-    AIAgent.  The fix pre-claims the slot so the inbound path sees it as
-    occupied.
-    """
+async def test_legacy_resume_marker_does_not_claim_or_schedule_empty_turn():
+    """A body-less legacy marker waits without creating an agent sentinel."""
     runner, adapter = make_restart_runner()
     source = make_restart_source(chat_id="race-chat")
     pending_entry = SessionEntry(
@@ -850,57 +835,24 @@ async def test_auto_resume_sets_sentinel_before_task_execution():
     )
     runner.session_store._entries = {pending_entry.session_key: pending_entry}
 
-    # Slow mock: hold the task open so we can inspect _running_agents
-    # while it's in-flight.
-    gate = asyncio.Event()
-
-    async def _slow_handle(event):
-        await gate.wait()
-
-    adapter.handle_message = _slow_handle
+    adapter.handle_message = AsyncMock()
 
     scheduled = runner._schedule_resume_pending_sessions()
 
-    assert scheduled == 1
-    # The sentinel must be set immediately — before the task starts executing.
-    assert pending_entry.session_key in runner._running_agents
-    assert runner._running_agents[pending_entry.session_key] is _AGENT_PENDING_SENTINEL
-    assert pending_entry.session_key in runner._running_agents_ts
-
-    # Release the task and let it complete.
-    gate.set()
-    await asyncio.sleep(0.05)
-
-    # After the task completes, the sentinel should be cleaned up.
+    assert scheduled == 0
     assert pending_entry.session_key not in runner._running_agents
+    adapter.handle_message.assert_not_awaited()
+    assert pending_entry.resume_pending is True
 
 
 @pytest.mark.asyncio
-async def test_auto_resume_runs_agent_exactly_once_through_full_path():
-    """Full-path regression: the pre-claim must NOT make auto-resume a no-op.
+async def test_legacy_resume_never_runs_agent_through_full_path():
+    """A session marker without a journal payload must never invoke the model.
 
-    The two tests above mock ``adapter.handle_message`` outright, so they
-    only prove the sentinel is set/cleaned around a stub — they never
-    exercise the real dispatch chain.  This drives the production path
-    end to end:
-
-        _schedule_resume_pending_sessions
-          -> _guarded_handle_message
-            -> adapter.handle_message            (real)
-              -> _process_message_background      (real)
-                -> _handle_message                (real)
-
-    The risk the pre-claim introduces is a *self-bounce*: the resume
-    turn's own ``_handle_message`` sees the sentinel it pre-claimed at
-    the early running-agent guard, queues the event into
-    ``_pending_messages`` and returns ``None`` without running the
-    agent.  The adapter's late-arrival drain (in
-    ``_process_message_background``'s ``finally``) re-dispatches the
-    queued event, and because the guard wrapper's ``finally`` releases
-    the pre-claim before the spawned drain task starts, the agent runs
-    exactly once.  This test locks that invariant in: the resume agent
-    must run once — never zero (regression) and never twice (the bug
-    the fix targets).
+    This wires the real adapter/runner path rather than a stub, proving that a
+    legacy ``resume_pending`` marker neither claims a session nor self-bounces
+    into an agent turn.  Journal-backed replay is covered by the continuity
+    restart tests; this path waits for a real inbound message.
     """
     runner, adapter = make_restart_runner()
     source = make_restart_source(chat_id="full-path-chat")
@@ -959,21 +911,19 @@ async def test_auto_resume_runs_agent_exactly_once_through_full_path():
     adapter._run_processing_hook = AsyncMock()
 
     scheduled = runner._schedule_resume_pending_sessions()
-    assert scheduled == 1
-    # Pre-claim must be visible immediately.
-    assert runner._running_agents.get(session_key) is _AGENT_PENDING_SENTINEL
+    assert scheduled == 0
+    assert session_key not in runner._running_agents
 
     # Let the guarded task, the background task, and the late-arrival
     # drain task all settle.
     for _ in range(20):
         await asyncio.sleep(0.02)
 
-    # Exactly one agent run for the resumed session — not zero (the
-    # pre-claim did not swallow the resume) and not two (no duplicate).
-    assert agent_runs == [session_key]
+    assert agent_runs == []
     # No leaked sentinel and no orphaned queued event.
     assert session_key not in runner._running_agents
     assert session_key not in getattr(adapter, "_pending_messages", {})
+    assert pending_entry.resume_pending is True
 
 
 # ---------------------------------------------------------------------------
@@ -1040,3 +990,40 @@ async def test_startup_restore_gate_releases_when_resume_turn_outlives_timeout(
     await slow_task
 
 
+
+
+@pytest.mark.asyncio
+async def test_scheduler_never_synthesizes_blank_legacy_resume_turn():
+    """A legacy resume marker has no durable inbound payload, so startup must
+    leave it pending rather than dispatching a blank synthetic model turn."""
+    runner, adapter = make_restart_runner()
+    adapter.interactive_resume = False  # non-interactive event source (webhook/API)
+    source = make_restart_source(chat_id="webhook-restore")
+    pending_entry = SessionEntry(
+        session_key="agent:main:webhook:dm:webhook-restore",
+        session_id="sid-wb",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        origin=source,
+        platform=Platform.WEBHOOK,
+        chat_type="dm",
+        resume_pending=True,
+        resume_reason="restart_interrupted",
+        last_resume_marked_at=datetime.now(),
+    )
+    runner.session_store._entries = {pending_entry.session_key: pending_entry}
+
+    captured: list[MessageEvent] = []
+
+    async def fake_handle_message(event: MessageEvent) -> None:
+        captured.append(event)
+
+    adapter.handle_message = fake_handle_message
+
+    scheduled = runner._schedule_resume_pending_sessions()
+    await asyncio.sleep(0)
+
+    assert scheduled == 0
+    resume_events = [e for e in captured if e.internal]
+    assert resume_events == []
+    assert pending_entry.resume_pending is True
