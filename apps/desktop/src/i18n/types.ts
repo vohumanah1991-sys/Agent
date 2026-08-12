@@ -246,6 +246,7 @@ export interface Translations {
     openStarmap: string
     enterHud: string
     exitHud: string
+    openGit: string
     layoutEditor: string
     layoutEditorTitle: string
   }
@@ -1815,6 +1816,10 @@ export interface Translations {
       noChanges: string
       notRepo: string
       noDiff: string
+      changes: string
+      history: string
+      commitHistory: string
+      noHistory: string
       scopeUncommitted: string
       scopeBranch: string
       scopeLastTurn: string
