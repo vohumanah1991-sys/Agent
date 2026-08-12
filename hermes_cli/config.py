@@ -2147,6 +2147,52 @@ def _persist_migration(config: Dict[str, Any]) -> None:
     save_config(config)
 
 
+def _drop_bfl_toolset_from_saved_lists(quiet: bool = False) -> List[str]:
+    """One-off: strip the retired ``bfl`` toolset name from saved config lists.
+
+    The Nous Portal FLUX 3 promo wrote ``bfl`` into ``platform_toolsets`` /
+    ``known_builtin_toolsets`` / ``agent.disabled_toolsets`` for anyone who
+    saved the picker while it shipped. The toolset is gone; the string is
+    inert but sticks around because ``hermes tools`` preserves unknown entries
+    (MCP server names). Not version-gated — a config already at the latest
+    version still needs this. Delete this helper once the removal release has
+    shipped long enough that leftover names are gone.
+    """
+    config = read_raw_config()
+    touched = False
+
+    def _drop(names: object) -> Optional[List[Any]]:
+        if not isinstance(names, list):
+            return None
+        kept = [n for n in names if str(n) != "bfl"]
+        return kept if len(kept) != len(names) else None
+
+    for section in ("platform_toolsets", "known_builtin_toolsets"):
+        by_platform = config.get(section)
+        if not isinstance(by_platform, dict):
+            continue
+        for platform, names in list(by_platform.items()):
+            pruned = _drop(names)
+            if pruned is not None:
+                by_platform[platform] = pruned
+                touched = True
+
+    agent_cfg = config.get("agent")
+    if isinstance(agent_cfg, dict):
+        pruned = _drop(agent_cfg.get("disabled_toolsets"))
+        if pruned is not None:
+            agent_cfg["disabled_toolsets"] = pruned
+            touched = True
+
+    if not touched:
+        return []
+
+    _persist_migration(config)
+    if not quiet:
+        print("  ✓ Removed retired 'bfl' toolset from saved tool lists")
+    return ["removed retired bfl toolset from saved lists"]
+
+
 def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, Any]:
     """
     Migrate config to latest version, prompting for new required fields.
@@ -2248,6 +2294,17 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, A
             if mcp_touched:
                 config["mcp_servers"] = raw_mcp_servers
                 _persist_migration(config)
+
+    # ── Always: drop the retired 'bfl' toolset from saved lists ──
+    # One-off cleanup for the Nous Portal FLUX 3 promo. Not version-gated —
+    # configs already at the latest version still carry the name. Runs before
+    # the validation below so it does not warn about a name it is removing.
+    try:
+        results["config_added"].extend(
+            _drop_bfl_toolset_from_saved_lists(quiet=quiet)
+        )
+    except Exception as _bfl_scrub_err:
+        logger.debug("bfl toolset scrub skipped: %s", _bfl_scrub_err)
 
     # ── Always: validate platform_toolsets after migration ──
     # A migration (or hand-edit) that leaves an invalid toolset name in

@@ -1440,6 +1440,40 @@ def test_default_config_kanban_block_not_dropped_by_duplicate_key():
     assert "auto_decompose" in kanban
 
 
+def test_migrate_drops_retired_bfl_toolset_from_saved_lists(tmp_path):
+    """One-off cleanup for the retired Nous Portal FLUX 3 ``bfl`` toolset.
+
+    Leaves MCP-style unknown names and other real toolsets alone.
+    """
+    from toolsets import TOOLSETS
+
+    assert "bfl" not in TOOLSETS
+
+    (tmp_path / "config.yaml").write_text(
+        f"_config_version: {DEFAULT_CONFIG['_config_version']}\n"
+        "platform_toolsets:\n"
+        "  cli:\n"
+        "    - web\n"
+        "    - bfl\n"
+        "    - my-mcp-server\n"
+        "known_builtin_toolsets:\n"
+        "  cli:\n"
+        "    - bfl\n"
+        "    - web\n"
+        "agent:\n"
+        "  disabled_toolsets:\n"
+        "    - bfl\n"
+        "    - spotify\n"
+    )
+    with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+        migrate_config(interactive=False, quiet=True)
+    raw = yaml.safe_load((tmp_path / "config.yaml").read_text())
+
+    assert raw["platform_toolsets"]["cli"] == ["web", "my-mcp-server"]
+    assert raw["known_builtin_toolsets"]["cli"] == ["web"]
+    assert raw["agent"]["disabled_toolsets"] == ["spotify"]
+
+
 def test_default_config_has_no_duplicate_top_level_keys():
     """Guard against any duplicate key silently shadowing a default."""
     import ast
