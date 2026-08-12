@@ -277,22 +277,217 @@ def test_block_goal_mode_rejects_missing_kind(monkeypatch, tmp_path):
 
 
 def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
-    """`capability` / `transient` are valid kinds in general but must not
-    let a goal_mode worker exit the loop without going through the judge."""
+    """Recoverable kinds remain judge-gated without an adaptive supervisor."""
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
-    for kind in ("capability", "transient"):
+    for kind in ("capability", "recoverable", "transient"):
         out = kt._handle_block({"reason": "blocked", "kind": kind})
         d = json.loads(out)
         assert "error" in d, f"kind={kind} should be rejected for goal_mode"
+
+    out = kt._handle_block({"reason": "waiting", "kind": "dependency"})
+    d = json.loads(out)
+    assert "error" in d, "parentless dependency must be rejected"
+    assert "unresolved parent" in d["error"]
 
     conn = kb.connect()
     try:
         assert kb.get_task(conn, tid).status == "running"
     finally:
         conn.close()
+
+
+def test_adaptive_supervisor_block_gate_reads_board_scoped_config(monkeypatch):
+    from hermes_cli import config as hermes_config
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(
+        hermes_config,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "adaptive_supervisor": {
+                    "enabled": True,
+                    "assignee": "devintegrator",
+                    "boards": ["dev-team"],
+                }
+            }
+        },
+    )
+
+    assert kt._adaptive_supervisor_accepts_block("recoverable", "dev-team") is True
+    assert kt._adaptive_supervisor_accepts_block("recoverable", "other") is False
+    assert kt._adaptive_supervisor_accepts_block("capability", "dev-team") is False
+    assert kt._adaptive_supervisor_accepts_block("needs_input", "dev-team") is False
+
+    monkeypatch.setattr(
+        hermes_config,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "adaptive_supervisor": {
+                    "enabled": True,
+                    "assignee": "devintegrator",
+                    "boards": ["dev-team"],
+                    "eligible_block_kinds": ["transient"],
+                }
+            }
+        },
+    )
+    assert kt._adaptive_supervisor_accepts_block("capability", "dev-team") is False
+    assert kt._adaptive_supervisor_accepts_block("recoverable", "dev-team") is False
+    assert kt._adaptive_supervisor_accepts_block("transient", "dev-team") is True
+
+
+def test_goal_mode_recoverable_block_allowed_when_supervisor_owns_board(
+    monkeypatch, tmp_path
+):
+    """An enabled supervisor turns the block into durable recovery input."""
+    from tools import kanban_tools as kt
+    from hermes_cli import config as hermes_config
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import profiles
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    board = kb.get_current_board()
+    monkeypatch.setattr(
+        hermes_config,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "adaptive_supervisor": {
+                    "enabled": True,
+                    "assignee": "devintegrator",
+                    "boards": [board],
+                    "eligible_block_kinds": ["recoverable"],
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: name == "devintegrator")
+
+    out = kt._handle_block(
+        {
+            "reason": "focused tests expose a repairable gap",
+            "kind": "recoverable",
+        }
+    )
+    result = json.loads(out)
+    assert result.get("ok") is True
+    assert result.get("recovery_task_id")
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.block_kind == "recoverable"
+        recovery = kb.get_task(conn, result["recovery_task_id"])
+        assert recovery is not None
+        assert recovery.created_by == "adaptive-supervisor"
+        assert recovery.status == "ready"
+    finally:
+        conn.close()
+
+
+def test_goal_mode_recovery_reservation_failure_rolls_back_block(
+    monkeypatch, tmp_path
+):
+    from tools import kanban_tools as kt
+    from hermes_cli import config as hermes_config
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import profiles
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    board = kb.get_current_board()
+    monkeypatch.setattr(
+        hermes_config,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "adaptive_supervisor": {
+                    "enabled": True,
+                    "assignee": "missing-supervisor",
+                    "boards": [board],
+                    "eligible_block_kinds": ["recoverable"],
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(profiles, "profile_exists", lambda _name: False)
+
+    result = json.loads(
+        kt._handle_block({"reason": "repairable failure", "kind": "recoverable"})
+    )
+    assert "error" in result
+    assert "durable adaptive recovery owner" in result["error"]
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, tid)
+        assert task.status == "running"
+        assert task.block_kind is None
+        recovery_count = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE created_by = 'adaptive-supervisor'"
+        ).fetchone()[0]
+        assert recovery_count == 0
+    finally:
+        conn.close()
+
+
+def test_goal_mode_recovery_success_fires_hook_once_after_commit(
+    monkeypatch, tmp_path
+):
+    """The lifecycle hook must fire only after the atomic block+reservation
+    commits, never on a rolled-back attempt."""
+    from tools import kanban_tools as kt
+    from hermes_cli import config as hermes_config
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import profiles
+
+    hook_calls: list[str] = []
+
+    def spy_hook(name, *args, **kwargs):
+        if name == "kanban_task_blocked":
+            hook_calls.append("blocked")
+
+    monkeypatch.setattr(kb, "_fire_kanban_lifecycle_hook", spy_hook)
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    board = kb.get_current_board()
+    monkeypatch.setattr(
+        hermes_config,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "adaptive_supervisor": {
+                    "enabled": True,
+                    "assignee": "devintegrator",
+                    "boards": [board],
+                    "eligible_block_kinds": ["recoverable"],
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: name == "devintegrator")
+
+    # First attempt: reservation fails (missing profile) -> no hook may fire.
+    monkeypatch.setattr(profiles, "profile_exists", lambda _name: False)
+    result = json.loads(
+        kt._handle_block({"reason": "repairable failure", "kind": "recoverable"})
+    )
+    assert "error" in result
+    assert hook_calls == [], "rolled-back block must not fire the lifecycle hook"
+
+    # Second attempt: reservation succeeds -> exactly one hook fires.
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: name == "devintegrator")
+    result = json.loads(
+        kt._handle_block({"reason": "repairable failure", "kind": "recoverable"})
+    )
+    assert result.get("ok") is True
+    assert result.get("recovery_task_id")
+    assert hook_calls == ["blocked"]
 
 
 def test_heartbeat_extends_claim_expires(worker_env):
@@ -549,6 +744,16 @@ def test_worker_lifecycle_through_tools(worker_env):
 # ---------------------------------------------------------------------------
 # System-prompt guidance injection
 # ---------------------------------------------------------------------------
+
+
+def test_kanban_guidance_separates_human_and_recoverable_blocks():
+    from agent.prompt_builder import KANBAN_GUIDANCE
+
+    assert 'kind="needs_input"' in KANBAN_GUIDANCE
+    assert 'kind="capability"' in KANBAN_GUIDANCE
+    assert 'kind="recoverable"' in KANBAN_GUIDANCE
+    assert "Never label a human or protected-action gate recoverable" in KANBAN_GUIDANCE
+    assert "secret-free `fingerprint`" in KANBAN_GUIDANCE
 
 
 def test_kanban_guidance_prompt_size_bounded():

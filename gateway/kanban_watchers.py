@@ -1220,14 +1220,22 @@ class GatewayKanbanWatchersMixin:
                 or "database disk image is malformed" in msg
             )
 
-        def _tick_once_for_board(slug: str) -> "Optional[object]":
-            """Run one dispatch_once for a specific board.
+        def _tick_once_for_board(
+            slug: str,
+            adaptive_supervisor_config: "Optional[Any]" = None,
+        ) -> "Optional[object]":
+            """Create recovery control-plane work, then dispatch one board.
 
-            Runs in a worker thread via `asyncio.to_thread`. `board=slug`
-            is passed through `dispatch_once` so `resolve_workspace` and
-            `_default_spawn` see the right paths. The per-board DB is
-            opened explicitly so concurrent boards never share a
-            connection handle or accidentally claim across each other.
+            Runs in a worker thread via `asyncio.to_thread`. ``board=slug``
+            is passed through ``dispatch_once`` so ``resolve_workspace`` and
+            ``_default_spawn`` see the right paths. The per-board DB is opened
+            explicitly so concurrent boards never share a connection handle or
+            accidentally claim across each other.
+
+            Adaptive supervision is intentionally before dispatch: an eligible
+            blocked event can mint one idempotent supervisor card and that card
+            can be claimed in the same tick. Configuration is re-read by the
+            caller every tick, so disabling the feature is an immediate stop.
             """
             conn = None
             fingerprint = _board_db_fingerprint(slug)
@@ -1261,6 +1269,30 @@ class GatewayKanbanWatchersMixin:
                 # re-ran the migration on a second connection, racing
                 # the first. See the matching comment in
                 # `_kanban_notifier_watcher` and issue #21378.
+                if adaptive_supervisor_config is not None:
+                    try:
+                        from hermes_cli.kanban_supervisor import create_recovery_cards
+
+                        recovery_ids = create_recovery_cards(
+                            conn,
+                            board=slug,
+                            config=adaptive_supervisor_config,
+                        )
+                        if recovery_ids:
+                            logger.info(
+                                "kanban adaptive supervisor [%s]: created recovery cards=%s",
+                                slug,
+                                recovery_ids,
+                            )
+                    except Exception:
+                        # Recovery automation is additive and fail-closed. A
+                        # malformed config or supervisor bug must never stop the
+                        # ordinary durable dispatcher.
+                        logger.exception(
+                            "kanban adaptive supervisor [%s]: tick failed; "
+                            "continuing ordinary dispatch",
+                            slug,
+                        )
                 return _kb.dispatch_once(
                     conn,
                     board=slug,
@@ -1310,12 +1342,28 @@ class GatewayKanbanWatchersMixin:
                         pass
 
         def _tick_once() -> "list[tuple[str, Optional[object]]]":
-            """Run one dispatch_once per board. Returns (slug, result) pairs.
+            """Run one supervision/dispatch tick per discovered board.
 
-            Enumerating boards on every tick keeps the dispatcher honest
-            when users create a new board mid-run: no restart required,
-            the next tick picks it up automatically.
+            Enumerating boards on every tick keeps the dispatcher honest when
+            users create a new board mid-run: no restart required, the next tick
+            picks it up automatically. Adaptive-supervisor config is also read
+            fresh each tick; absent/malformed config disables recovery-card
+            creation without affecting ordinary dispatch.
             """
+            adaptive_supervisor_config = None
+            try:
+                from hermes_cli.kanban_supervisor import (
+                    resolve_adaptive_supervisor_config,
+                )
+
+                adaptive_supervisor_config = resolve_adaptive_supervisor_config(
+                    _load_config()
+                )
+            except Exception:
+                logger.exception(
+                    "kanban adaptive supervisor: config resolution failed; disabled "
+                    "for this tick"
+                )
             try:
                 boards = _kb.list_boards(include_archived=False)
             except Exception:
@@ -1323,7 +1371,12 @@ class GatewayKanbanWatchersMixin:
             out: list[tuple[str, "Optional[object]"]] = []
             for b in boards:
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
-                out.append((slug, _tick_once_for_board(slug)))
+                out.append(
+                    (
+                        slug,
+                        _tick_once_for_board(slug, adaptive_supervisor_config),
+                    )
+                )
             return out
 
         def _ready_nonempty() -> bool:

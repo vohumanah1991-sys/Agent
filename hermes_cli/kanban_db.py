@@ -122,7 +122,13 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 # ``BLOCK_RECURRENCE_LIMIT``) escalates them to ``triage`` if a cron keeps
 # unblocking them only to have the worker re-block for the same reason.
 # ``None`` = legacy/un-typed block (treated as a generic human blocker).
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+VALID_BLOCK_KINDS = {
+    "dependency",
+    "needs_input",
+    "capability",
+    "recoverable",
+    "transient",
+}
 
 # After a task has been blocked, unblocked, and re-blocked this many times for
 # the same (truly-blocked) reason, the unblock-loop breaker stops trusting the
@@ -5885,7 +5891,10 @@ def block_task(
     *,
     reason: Optional[str] = None,
     kind: Optional[str] = None,
+    fingerprint: Optional[str] = None,
     expected_run_id: Optional[int] = None,
+    _allow_nested_txn: bool = False,
+    _defer_blocked_hook: bool = False,
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
 
@@ -5907,9 +5916,20 @@ def block_task(
       of ``blocked`` — breaking the cron-unblock ↔ worker-re-block loop and
       forcing a human-in-the-loop triage decision.
 
+    * ``recoverable`` — a deterministic engineering/graph failure that an
+      explicitly configured adaptive supervisor may route into a bounded repair
+      workflow. Without that opt-in supervisor it remains blocked like any other
+      non-dependency kind.
+
     * ``transient`` — treated like a generic block for routing, but a worker
       can use it to signal "this might clear on its own"; it still participates
       in the loop breaker so a forever-flaky task eventually escalates.
+
+    ``fingerprint`` is an optional stable failure-class identifier (for example
+    ``pytest:provider-fallback:assertion``). When present, recurrence accounting
+    treats a changed fingerprint as progress and resets the same-cause streak;
+    identical fingerprints continue the streak. Omitting it preserves the
+    legacy kind-only behavior.
 
     Returns True on any successful transition (to ``blocked``, ``todo``, or
     ``triage``), False when the task wasn't in a blockable state.
@@ -5919,7 +5939,7 @@ def block_task(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
     recurrences = 0
-    with write_txn(conn):
+    with write_txn(conn, allow_nested=_allow_nested_txn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?",
             (task_id,),
@@ -5938,12 +5958,49 @@ def block_task(
             and cur_row["block_recurrences"] is not None
             else 0
         )
+        fingerprint = str(fingerprint or "").strip() or None
+        prior_fingerprint = None
+        if fingerprint is not None:
+            prior_event = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? "
+                "AND kind IN ('blocked', 'block_loop_detected') "
+                "ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if prior_event is not None and prior_event["payload"]:
+                try:
+                    prior_payload = json.loads(prior_event["payload"])
+                except (json.JSONDecodeError, TypeError):
+                    prior_payload = {}
+                if isinstance(prior_payload, dict):
+                    raw_prior_fingerprint = prior_payload.get("fingerprint")
+                    prior_fingerprint = (
+                        str(raw_prior_fingerprint).strip()
+                        if raw_prior_fingerprint is not None
+                        else None
+                    ) or None
 
         # Dependency blocks never enter the human ``blocked`` bucket — they
         # wait in ``todo`` and let ``recompute_ready`` gate on parents. Routing
         # here (rather than ``blocked``) is what keeps a cron from ever seeing
         # a dependency-wait as something to "unblock".
         if kind == "dependency":
+            # A dependency block is only legitimate while the task actually
+            # waits on an unresolved parent. A parentless task would otherwise
+            # route to todo and instantly re-promote to ready, letting a goal
+            # worker terminate its run with zero durable state change (and
+            # bypass the completion judge). Treat that as a misclassification.
+            has_undone_parent = conn.execute(
+                "SELECT 1 FROM task_links l "
+                "JOIN tasks p ON p.id = l.parent_id "
+                "WHERE l.child_id = ? "
+                "AND p.status NOT IN ('done', 'archived') LIMIT 1",
+                (task_id,),
+            ).fetchone() is not None
+            if not has_undone_parent:
+                raise ValueError(
+                    "kind='dependency' requires at least one unresolved parent"
+                )
             cur = conn.execute(
                 """
                 UPDATE tasks
@@ -5974,19 +6031,21 @@ def block_task(
                 {
                     "reason": reason,
                     "kind": kind,
+                    "fingerprint": fingerprint,
                     "source_status": source_status,
                 },
                 run_id=run_id,
             )
             _blocked_task = get_task(conn, task_id)
-            _fire_kanban_lifecycle_hook(
-                "kanban_task_blocked",
-                task_id,
-                board=get_current_board(),
-                assignee=_blocked_task.assignee if _blocked_task else None,
-                run_id=run_id,
-                reason=reason,
-            )
+            if not _defer_blocked_hook:
+                _fire_kanban_lifecycle_hook(
+                    "kanban_task_blocked",
+                    task_id,
+                    board=get_current_board(),
+                    assignee=_blocked_task.assignee if _blocked_task else None,
+                    run_id=run_id,
+                    reason=reason,
+                )
             return True
 
         # Truly-blocked kinds. Increment the unblock-loop counter when this is a
@@ -5995,7 +6054,12 @@ def block_task(
         # the work pool), so a stored block_kind that matches the incoming kind
         # means: blocked → unblocked → about-to-re-block for the same cause.
         # An un-typed (None) block compares as "same" to a prior un-typed block.
-        same_cause = prev_kind == kind
+        # With a stable failure fingerprint, changed failure class is evidence
+        # of progress and resets the recurrence streak. Legacy callers that omit
+        # the fingerprint retain the historical kind-only comparison.
+        same_cause = prev_kind == kind and (
+            fingerprint is None or prior_fingerprint == fingerprint
+        )
         recurrences = prev_recurrences + 1 if same_cause else 1
 
         if recurrences >= BLOCK_RECURRENCE_LIMIT:
@@ -6032,6 +6096,7 @@ def block_task(
                 {
                     "reason": reason,
                     "kind": kind,
+                    "fingerprint": fingerprint,
                     "recurrences": recurrences,
                     "limit": BLOCK_RECURRENCE_LIMIT,
                     "source_status": source_status,
@@ -6090,21 +6155,47 @@ def block_task(
                 {
                     "reason": reason,
                     "kind": kind,
+                    "fingerprint": fingerprint,
                     "recurrences": recurrences,
                     "source_status": source_status,
                 },
                 run_id=run_id,
             )
         _blocked_task = get_task(conn, task_id)
+    if not _defer_blocked_hook:
+        _fire_kanban_lifecycle_hook(
+            "kanban_task_blocked",
+            task_id,
+            board=get_current_board(),
+            assignee=_blocked_task.assignee if _blocked_task else None,
+            run_id=run_id,
+            reason=reason,
+        )
+    return True
+
+
+def fire_kanban_task_blocked_hook(
+    conn: sqlite3.Connection,
+    task_id: str,
+    reason: Optional[str] = None,
+) -> None:
+    """Fire ``kanban_task_blocked`` after an atomic block+reservation commits.
+
+    ``block_task(_defer_blocked_hook=True)`` skips the hook so an outer
+    transaction can roll the block back without observers seeing a
+    committed-looking event. Call this helper only after the outer transaction
+    successfully commits.
+    """
+    blocked_task = get_task(conn, task_id)
+    run = latest_run(conn, task_id)
     _fire_kanban_lifecycle_hook(
         "kanban_task_blocked",
         task_id,
         board=get_current_board(),
-        assignee=_blocked_task.assignee if _blocked_task else None,
-        run_id=run_id,
+        assignee=blocked_task.assignee if blocked_task else None,
+        run_id=run.id if run else None,
         reason=reason,
     )
-    return True
 
 
 

@@ -18,6 +18,7 @@ from tools.skill_manager_tool import (
     _delete_skill,
     _write_file,
     _remove_file,
+    _find_skill,
     skill_manage,
 )
 from agent.skill_utils import (
@@ -142,6 +143,33 @@ class TestValidateFilePath:
         # Only SKILL.md gets the root-level exception, not arbitrary files.
         err = _validate_file_path("README.md")
         assert "File must be under one of:" in err
+
+
+# ---------------------------------------------------------------------------
+# _find_skill
+# ---------------------------------------------------------------------------
+
+
+class TestFindSkill:
+    def test_finds_bare_name(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            found = _find_skill("my-skill")
+            assert found is not None
+            assert found["path"] == tmp_path / "my-skill"
+
+    def test_finds_category_qualified_name(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT, category="tristar")
+            found = _find_skill("tristar/my-skill")
+            assert found is not None
+            assert found["path"] == tmp_path / "tristar" / "my-skill"
+
+    def test_missing_returns_none(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert _find_skill("no-such-skill") is None
+            assert _find_skill("tristar/no-such-skill") is None
 
 
 # ---------------------------------------------------------------------------

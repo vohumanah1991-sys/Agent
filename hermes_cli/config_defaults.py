@@ -2400,6 +2400,28 @@ DEFAULT_CONFIG = {
         # worker process (if still running host-locally) is terminated
         # before the reclaim.  0 disables stale detection entirely.
         "dispatch_stale_timeout_seconds": 14400,
+        # Adaptive graph recovery is opt-in and fail-closed. When enabled, the
+        # gateway creates one idempotent supervisor card for each newly blocked
+        # recoverable/transient run on an allowed board. The supervisor is a
+        # control-plane agent: it may create/reassign/link repair, re-review,
+        # re-test, and integration cards, but it does not implement product code
+        # or route around human/protected-action blocks. Config is re-read every
+        # dispatcher tick, so enabled=false is an immediate stop.
+        "adaptive_supervisor": {
+            "enabled": False,
+            "assignee": "",
+            "boards": [],
+            "skills": [],
+            "eligible_block_kinds": ["recoverable", "transient"],
+            "max_per_tick": 3,
+            "max_runtime_seconds": 1800,
+            # Do not fan out recovery cards for a historical backlog when the
+            # feature is first enabled. Only recent blocked runs are eligible.
+            "max_block_age_seconds": 3600,
+            # Monotonic per-source-task circuit breaker. Fingerprint changes are
+            # evidence for the supervisor, never authority to reset this budget.
+            "max_recovery_cycles": 2,
+        },
         # Orphaned-card reconciliation: each dispatcher tick, requeue
         # 'running' cards whose claim bookkeeping is broken (claim_lock or
         # claim_expires NULL with a dead/gone worker) — zombies invisible
