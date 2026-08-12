@@ -14830,6 +14830,8 @@ else:
 
 _RESIZE_RE = re.compile(rb"\x1b\[RESIZE:(\d+);(\d+)\]")
 _PTY_READ_CHUNK_TIMEOUT = 0.2
+_PTY_EPOCH_RE = re.compile(r"[0-9a-f]{32}")
+_PTY_MAX_CLIENT_OFFSET = (1 << 53) - 1
 
 # Keep-alive PTY sessions: a terminal connecting with ``?attach=<token>`` is
 # bound to a process that survives disconnect/refresh and is reattachable.
@@ -14841,6 +14843,39 @@ PTY_REGISTRY = PtySessionRegistry(
     buffer_cap=1 * 1024 * 1024,
     read_timeout=_PTY_READ_CHUNK_TIMEOUT,
 )
+
+
+def _parse_pty_replay_cursor(ws: "WebSocket") -> tuple[Optional[str], Optional[int]]:
+    """Parse the optional all-or-nothing PTY replay cursor.
+
+    Offsets cross the JavaScript/Python boundary, so they are restricted to
+    non-negative safe integers and canonical decimal spelling. Epochs are the
+    128-bit lowercase-hex values minted by ``PtySession``. Rejecting malformed
+    cursors before spawning or attaching avoids silently treating typos as a
+    first connection and duplicating terminal history.
+    """
+    epochs = ws.query_params.getlist("epoch")
+    offsets = ws.query_params.getlist("offset")
+    if len(epochs) > 1 or len(offsets) > 1:
+        raise ValueError("duplicate epoch or offset")
+
+    raw_epoch = epochs[0] if epochs else None
+    raw_offset = offsets[0] if offsets else None
+    if raw_epoch is None and raw_offset is None:
+        return None, None
+    if raw_epoch is None or raw_offset is None:
+        raise ValueError("epoch and offset must be provided together")
+    if not (ws.query_params.get("attach") or "").strip():
+        raise ValueError("epoch and offset require an attach token")
+    if _PTY_EPOCH_RE.fullmatch(raw_epoch) is None:
+        raise ValueError("epoch must be 32 lowercase hexadecimal characters")
+    if re.fullmatch(r"0|[1-9][0-9]*", raw_offset) is None:
+        raise ValueError("offset must be a canonical non-negative integer")
+
+    offset = int(raw_offset)
+    if offset > _PTY_MAX_CLIENT_OFFSET:
+        raise ValueError("offset exceeds the JavaScript safe-integer range")
+    return raw_epoch, offset
 
 
 async def _legacy_pump(ws: "WebSocket", bridge) -> None:
@@ -16088,6 +16123,16 @@ async def pty_ws(ws: WebSocket) -> None:
         await ws.close(code=4408, reason=_ws_close_reason(client_reason))
         return
 
+    try:
+        client_epoch, client_offset = _parse_pty_replay_cursor(ws)
+    except ValueError as exc:
+        _log.warning("pty refused: invalid replay cursor peer=%s error=%s", peer, exc)
+        await ws.close(
+            code=4400,
+            reason=_ws_close_reason(f"invalid replay cursor: {exc}"),
+        )
+        return
+
     await ws.accept()
     _log.info("pty accepted peer=%s mode=%s cred=%s", peer, mode, cred)
 
@@ -16187,15 +16232,19 @@ async def pty_ws(ws: WebSocket) -> None:
         await ws.close(code=1011)
         return
 
-    await session.attach(ws)
-
-    # --- writer loop: WebSocket → PTY master ----------------------------
-    # No reader task here: the session's drain task (spawned once per PTY,
-    # inside the registry) forwards PTY output to whichever socket is
-    # attached and rings-buffers it while detached.  On child EOF the drain
-    # closes the attached socket with 4410, which unparks ``ws.receive()``
-    # below — same half-open-socket protection the legacy pump has (#54028).
     try:
+        await session.attach(
+            ws,
+            client_offset=client_offset,
+            client_epoch=client_epoch,
+        )
+
+        # --- writer loop: WebSocket → PTY master ------------------------
+        # No reader task here: the session's drain task (spawned once per PTY,
+        # inside the registry) forwards PTY output to whichever socket is
+        # attached and rings-buffers it while detached. On child EOF the drain
+        # closes the attached socket with 4410, which unparks ``ws.receive()``
+        # below -- same half-open-socket protection the legacy pump has.
         while True:
             try:
                 msg = await ws.receive()
