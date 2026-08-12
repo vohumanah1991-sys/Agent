@@ -18891,7 +18891,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 response = ""
 
-            # Auto voice reply: send TTS audio before the text response
+            # Auto voice reply (voice-last): when streaming already delivered
+            # the text, send the voice note now — it lands after the streamed
+            # reply. Otherwise defer to the base-adapter post-handler via the
+            # ``auto_tts_wanted`` event marker so the voice note is sent AFTER
+            # the text reply, never before it.
             _already_sent = bool(agent_result.get("already_sent"))
             # Skip when streaming TTS already delivered audio for this turn (#60671).
             _stts_adapter = self._adapter_for_source(source)
@@ -18903,7 +18907,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 not _streaming_tts_done
                 and self._should_send_voice_reply(event, response, agent_messages, already_sent=_already_sent)
             ):
-                await self._send_voice_reply(event, response)
+                if _already_sent:
+                    await self._send_voice_reply(event, response)
+                else:
+                    try:
+                        event.metadata["auto_tts_wanted"] = True
+                    except Exception:
+                        logger.debug("failed to mark auto_tts_wanted on event", exc_info=True)
 
             # If streaming already delivered the response, extract and
             # deliver any MEDIA: files before returning None.  Streaming
@@ -20047,7 +20057,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return bool(getattr(self.config, "stt_echo_transcripts", True))
 
     async def _send_voice_reply(self, event: MessageEvent, text: str) -> None:
-        """Generate TTS audio and send as a voice message before the text reply."""
+        """Generate TTS audio and send as a voice message.
+
+        Only called when streaming already delivered the reply text
+        (``already_sent``), so the voice note lands AFTER the text
+        (voice-last). Non-streaming turns are deferred to the base-adapter
+        post-handler via the ``auto_tts_wanted`` event marker, which sends
+        the voice note after the text reply as well.
+        """
         audio_path = None
         actual_paths: List[str] = []
         try:
