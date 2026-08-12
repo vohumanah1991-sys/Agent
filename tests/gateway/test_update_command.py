@@ -48,7 +48,7 @@ class TestHandleUpdateCommand:
 
     @pytest.mark.asyncio
     async def test_no_git_directory(self, tmp_path):
-        """Returns an error when .git does not exist."""
+        """A gateway chat must not replace the checkout it is executing from."""
         runner = _make_runner()
         event = _make_event()
         # Point _hermes_home to tmp_path and project_root to a dir without .git
@@ -61,9 +61,6 @@ class TestHandleUpdateCommand:
             MockPath.__truediv__ = Path.__truediv__
             # Easier: just patch the __file__ resolution in the method
             pass
-
-        # Simpler approach — mock at method level using a wrapper
-        runner = _make_runner()
 
         with patch("gateway.run._hermes_home", tmp_path):
             # The handler does Path(__file__).parent.parent.resolve()
@@ -176,6 +173,46 @@ class TestHandleUpdateCommand:
         call_kwargs = mock_popen.call_args[1]
         assert call_kwargs.get("start_new_session") is True
         assert "Starting Hermes update" in result
+
+    @pytest.mark.asyncio
+    async def test_disabled_update_refuses_before_writing_or_spawning(self, tmp_path):
+        """Disabled gateway update leaves no checkout-mutating IPC state behind."""
+        runner = _make_runner()
+        runner._read_user_config = lambda: {
+            "updates": {"gateway_apply_enabled": False}
+        }
+        event = _make_event()
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+
+        with patch("gateway.run._hermes_home", hermes_home), \
+             patch("subprocess.Popen") as popen:
+            result = await runner._handle_update_command(event)
+
+        assert "external trusted release process" in result
+        popen.assert_not_called()
+        assert not (hermes_home / ".update_pending.json").exists()
+        assert not (hermes_home / ".update_exit_code").exists()
+
+    @pytest.mark.asyncio
+    async def test_disabled_update_does_not_fallback_without_setsid(self, tmp_path):
+        """Disabled gateway update does not spawn the detached fallback either."""
+        runner = _make_runner()
+        runner._read_user_config = lambda: {
+            "updates": {"gateway_apply_enabled": False}
+        }
+        event = _make_event()
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+
+        with patch("gateway.run._hermes_home", hermes_home), \
+             patch("shutil.which", return_value=None), \
+             patch("subprocess.Popen") as popen:
+            result = await runner._handle_update_command(event)
+
+        assert "external trusted release process" in result
+        popen.assert_not_called()
+        assert not (hermes_home / ".update_pending.json").exists()
 
 
 # ---------------------------------------------------------------------------

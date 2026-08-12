@@ -31,6 +31,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
 from gateway.config import coerce_systemd_watchdog_seconds, load_gateway_config
 from gateway.status import terminate_pid
+from hermes_cli.lifecycle_lock import LifecycleContentionError, lifecycle_serialized
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -4094,6 +4095,11 @@ def generate_launchd_plist() -> str:
     log_dir.mkdir(parents=True, exist_ok=True)
     label = get_launchd_label()
     profile_arg = _profile_arg(hermes_home)
+    # launchd escalates a service stop from SIGTERM to SIGKILL at ExitTimeOut.
+    # Mirror the systemd service budget: preserve 30s for post-drain teardown
+    # and a 60s minimum when the configured drain is immediate or short.
+    _drain_timeout = int(_get_restart_drain_timeout() or 0)
+    exit_timeout = max(60, _drain_timeout + 30)
     # Build a sane PATH for the launchd plist.  launchd provides only a
     # minimal default (/usr/bin:/bin:/usr/sbin:/sbin) which misses Homebrew,
     # nvm, cargo, etc.  We prepend venv/bin and node_modules/.bin (matching
@@ -4190,13 +4196,13 @@ def generate_launchd_plist() -> str:
 
     <!-- ThrottleInterval raises launchd's default 10s minimum respawn interval
          to 30s so a crash-looping gateway can't hammer launchd into a rapid
-         respawn storm; ExitTimeOut gives the gateway 25s of graceful-drain
-         headroom before launchd escalates from SIGTERM to SIGKILL on stop. -->
+         respawn storm; ExitTimeOut covers the configured graceful drain plus
+         teardown headroom before launchd escalates from SIGTERM to SIGKILL. -->
     <key>ThrottleInterval</key>
     <integer>30</integer>
 
     <key>ExitTimeOut</key>
-    <integer>25</integer>
+    <integer>{exit_timeout}</integer>
 {nofile_block}
     <key>StandardOutPath</key>
     <string>{log_dir}/gateway.log</string>
@@ -4432,6 +4438,7 @@ def refresh_launchd_plist_if_needed() -> bool:
     return True
 
 
+@lifecycle_serialized("gateway service installation")
 def launchd_install(force: bool = False):
     plist_path = get_launchd_plist_path()
 
@@ -4473,6 +4480,7 @@ def launchd_install(force: bool = False):
     print(f"  tail -f {_dhh()}/logs/gateway.log  # View logs")
 
 
+@lifecycle_serialized("gateway service removal")
 def launchd_uninstall():
     plist_path = get_launchd_plist_path()
     label = get_launchd_label()
@@ -4489,6 +4497,7 @@ def launchd_uninstall():
     print("✓ Service uninstalled")
 
 
+@lifecycle_serialized("gateway service start")
 def launchd_start():
     plist_path = get_launchd_plist_path()
     label = get_launchd_label()
@@ -4547,6 +4556,7 @@ def launchd_start():
     _clear_launchd_unsupported_marker()
 
 
+@lifecycle_serialized("gateway service stop")
 def launchd_stop():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"
@@ -4630,6 +4640,7 @@ def _wait_for_gateway_exit(
     return True
 
 
+@lifecycle_serialized("gateway service restart")
 def launchd_restart():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"
@@ -6860,6 +6871,9 @@ def gateway_command(args):
         # sudo. Same exit code as before — just gives the wizard a way to
         # intercept the same condition with friendlier guidance before the
         # error is raised.
+        print(str(e))
+        sys.exit(1)
+    except LifecycleContentionError as e:
         print(str(e))
         sys.exit(1)
 

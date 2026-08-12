@@ -1167,6 +1167,35 @@ def build_resume_recovery_note(
     )
 
 
+def _interactive_resume_waits_for_user(adapter: Any, config: Optional[dict] = None) -> bool:
+    """Return whether an interrupted interactive session should stop for input.
+
+    Interactive adapters historically acknowledged the restore and asked the
+    user what to do next.  Operators with many concurrent messaging threads can
+    opt into true continuation with
+    ``agent.gateway_auto_continue_interactive: true``.  The default remains the
+    conservative acknowledgement behavior for existing installations.
+
+    ``config`` is injectable so the policy is unit-testable without touching a
+    user's profile.  Runtime calls load the active gateway config directly;
+    this setting is only consulted during restart recovery.
+    """
+    if config is None:
+        config = _load_gateway_runtime_config()
+    raw = cfg_get(
+        config,
+        "agent",
+        "gateway_auto_continue_interactive",
+        default=False,
+    )
+    enabled = raw is True or (
+        isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
+    ) or (
+        isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw != 0
+    )
+    return bool(getattr(adapter, "interactive_resume", True)) and not enabled
+
+
 # Assistant-message fields that must survive transcript replay so multi-turn
 # reasoning context, prefix-cache hits, and provider-specific echo
 # requirements all behave the same on the gateway as they do in the CLI.
@@ -5515,8 +5544,8 @@ class TurnRunner:
             # present to answer and an acknowledgement would silently
             # abandon the task (#57056).
             _resume_adapter = self._runner._adapter_for_source(ctx.source)
-            _interactive_resume = bool(
-                getattr(_resume_adapter, "interactive_resume", True)
+            _interactive_resume = _interactive_resume_waits_for_user(
+                _resume_adapter
             )
             ctx.message = build_resume_recovery_note(
                 _reason, ctx.message, interactive=_interactive_resume,
@@ -5564,9 +5593,7 @@ class TurnRunner:
             ctx.message = build_resume_recovery_note(
                 _sn_reason,
                 "",
-                interactive=bool(
-                    getattr(_sn_adapter, "interactive_resume", True)
-                ),
+                interactive=_interactive_resume_waits_for_user(_sn_adapter),
             )
 
         _approval_session_key = ctx.session_key or ""
@@ -23988,6 +24015,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             adapter.get_pending_message(session_key)  # consume and discard
         if _iac_state is not None:
             _iac_state.persistent.pending_command_text = None
+        # Explicit /stop and /new supersede automatic restart recovery.  A
+        # stale resume_pending marker otherwise replays the just-stopped turn
+        # on the next gateway boot, making /stop appear ineffective and
+        # feeding restart loops.  These are the only callers of this helper.
+        try:
+            await self.async_session_store.clear_resume_pending(session_key)
+        except Exception:
+            logger.debug(
+                "Failed to clear resume_pending after explicit session interrupt",
+                exc_info=True,
+            )
         if release_running_state:
             self._release_running_agent_state(session_key)
             # Evict the cached agent: ``_interrupt_requested`` is only

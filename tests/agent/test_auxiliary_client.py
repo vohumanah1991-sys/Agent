@@ -1796,6 +1796,153 @@ class TestAuxiliaryFallbackLayering:
         # Main agent fallback should NOT be needed when chain succeeds
         mock_main.assert_not_called()
 
+    def test_sync_configured_chain_advances_after_first_fallback_rate_limit(self):
+        """A capacity failure on fallback[0] must continue to fallback[1]."""
+        primary_client = MagicMock()
+        primary_client.chat.completions.create.side_effect = self._make_payment_err()
+
+        first_fallback = MagicMock()
+
+        class _RateLimit(Exception):
+            status_code = 429
+
+        first_fallback.chat.completions.create.side_effect = _RateLimit(
+            "fallback rate limited"
+        )
+
+        second_fallback = MagicMock()
+        second_fallback.chat.completions.create.return_value = MagicMock(choices=[
+            MagicMock(message=MagicMock(content="second fallback served"))
+        ])
+
+        def _chain(_task, _provider, *, excluded_indices=None, **_kwargs):
+            excluded = set(excluded_indices or ())
+            if 0 not in excluded:
+                return first_fallback, "deepseek-v4-flash", "fallback_chain[0](deepseek)"
+            if 1 not in excluded:
+                return second_fallback, "gpt-5.6-sol", "fallback_chain[1](openai-codex)"
+            return None, None, ""
+
+        with patch("agent.auxiliary_client._get_cached_client",
+                   return_value=(primary_client, "grok-4.5")), \
+             patch("agent.auxiliary_client._resolve_task_provider_model",
+                   return_value=("xai-oauth", "grok-4.5", None, None, None)), \
+             patch("agent.auxiliary_client._try_configured_fallback_chain",
+                   side_effect=_chain), \
+             patch("agent.auxiliary_client._try_main_agent_model_fallback") as mock_main:
+            result = call_llm(
+                task="approval",
+                messages=[{"role": "user", "content": "classify"}],
+            )
+
+        assert result.choices[0].message.content == "second fallback served"
+        assert first_fallback.chat.completions.create.call_count == 1
+        assert second_fallback.chat.completions.create.call_count == 1
+        mock_main.assert_not_called()
+
+    def test_async_configured_chain_advances_after_first_fallback_timeout(self):
+        """The async path must also exhaust configured candidates in order."""
+        primary_client = MagicMock()
+        primary_client.chat.completions.create = AsyncMock(side_effect=self._make_payment_err())
+
+        class _Timeout(Exception):
+            pass
+        _Timeout.__name__ = "APITimeoutError"
+
+        first_fallback = MagicMock()
+        first_fallback.chat.completions.create = AsyncMock(
+            side_effect=_Timeout("fallback timed out")
+        )
+        second_fallback = MagicMock()
+        second_fallback.chat.completions.create = AsyncMock(
+            return_value=MagicMock(choices=[
+                MagicMock(message=MagicMock(content="async second served"))
+            ])
+        )
+
+        def _chain(_task, _provider, *, excluded_indices=None, **_kwargs):
+            excluded = set(excluded_indices or ())
+            if 0 not in excluded:
+                return first_fallback, "deepseek-v4-flash", "fallback_chain[0](deepseek)"
+            if 1 not in excluded:
+                return second_fallback, "gpt-5.6-sol", "fallback_chain[1](openai-codex)"
+            return None, None, ""
+
+        def _to_async(client, model, **_kwargs):
+            return client, model
+
+        with patch("agent.auxiliary_client._get_cached_client",
+                   return_value=(primary_client, "grok-4.5")), \
+             patch("agent.auxiliary_client._resolve_task_provider_model",
+                   return_value=("xai-oauth", "grok-4.5", None, None, None)), \
+             patch("agent.auxiliary_client._try_configured_fallback_chain",
+                   side_effect=_chain), \
+             patch("agent.auxiliary_client._to_async_client", side_effect=_to_async), \
+             patch("agent.auxiliary_client._try_main_agent_model_fallback") as mock_main:
+            import asyncio
+            result = asyncio.run(async_call_llm(
+                task="approval",
+                messages=[{"role": "user", "content": "classify"}],
+            ))
+
+        assert result.choices[0].message.content == "async second served"
+        assert first_fallback.chat.completions.create.await_count == 1
+        assert second_fallback.chat.completions.create.await_count == 1
+        mock_main.assert_not_called()
+
+    def test_rate_limited_primary_is_bypassed_during_retry_after_cooldown(self):
+        """A second task call must not pay another doomed primary 429 RTT."""
+        primary_client = MagicMock()
+
+        class _RateLimit(Exception):
+            status_code = 429
+
+            def __init__(self):
+                super().__init__("primary rate limited")
+                self.response = MagicMock(headers={"Retry-After": "120"})
+
+        primary_client.chat.completions.create.side_effect = _RateLimit()
+
+        fallback_client = MagicMock()
+        fallback_client.chat.completions.create.return_value = MagicMock(choices=[
+            MagicMock(message=MagicMock(content="fallback served"))
+        ])
+
+        with patch("agent.auxiliary_client._get_cached_client",
+                   return_value=(primary_client, "grok-4.5")), \
+             patch("agent.auxiliary_client._resolve_task_provider_model",
+                   return_value=("xai-oauth", "grok-4.5", None, None, None)), \
+             patch("agent.auxiliary_client._try_configured_fallback_chain",
+                   return_value=(fallback_client, "deepseek-v4-flash",
+                                 "fallback_chain[0](deepseek)")), \
+             patch("agent.auxiliary_client._recover_provider_pool", return_value=False), \
+             patch("agent.auxiliary_client._try_main_agent_model_fallback"):
+            first = call_llm(
+                task="approval",
+                messages=[{"role": "user", "content": "first"}],
+            )
+            primary_attempts = primary_client.chat.completions.create.call_count
+            second = call_llm(
+                task="approval",
+                messages=[{"role": "user", "content": "second"}],
+            )
+
+        assert first.choices[0].message.content == "fallback served"
+        assert second.choices[0].message.content == "fallback served"
+        assert primary_client.chat.completions.create.call_count == primary_attempts
+        assert fallback_client.chat.completions.create.call_count == 2
+
+    def test_retry_after_seconds_reads_header_and_bounds_value(self):
+        from agent.auxiliary_client import _retry_after_seconds
+
+        err = Exception("rate limited")
+        err.response = MagicMock(headers={"Retry-After": "120"})  # type: ignore[attr-defined]
+        assert _retry_after_seconds(err) == 120.0
+
+        huge = Exception("rate limited")
+        huge.response = MagicMock(headers={"Retry-After": "999999"})  # type: ignore[attr-defined]
+        assert _retry_after_seconds(huge) == 86400.0
+
 
     def test_warning_emitted_when_all_fallbacks_exhausted(self, monkeypatch, caplog):
         """When chain AND main model both fail, a user-visible warning fires before re-raise."""
@@ -4596,3 +4743,79 @@ class TestFastModelTier:
             _FAST_MODEL_TASKS
         )
         assert not overlap
+
+
+class TestConfiguredFallbackChainDeadline:
+    def test_sync_candidates_share_one_monotonic_timeout_budget(self, monkeypatch):
+        """A timed-out first candidate cannot reset the full task budget."""
+        from agent import auxiliary_client as ac
+
+        now = [100.0]
+        seen = []
+
+        def chain(_task, _failed, **kwargs):
+            excluded = kwargs.get("excluded_indices", set())
+            if 0 not in excluded:
+                return object(), "first", "fallback_chain[0](first)"
+            if 1 not in excluded:
+                return object(), "second", "fallback_chain[1](second)"
+            return None, None, ""
+
+        def candidate(*_args, **kwargs):
+            seen.append(kwargs["effective_timeout"])
+            if len(seen) == 1:
+                now[0] += 7.0
+                raise TimeoutError("first candidate timed out")
+            return "second-response"
+
+        monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(ac, "_try_configured_fallback_chain", chain)
+        monkeypatch.setattr(ac, "_call_fallback_candidate_sync", candidate)
+
+        result = ac._call_configured_chain_sync(
+            task="compression", failed_provider="primary", failed_model=None,
+            reason="timeout", messages=[], temperature=None, max_tokens=None,
+            tools=None, effective_timeout=10.0, effective_extra_body={},
+            reasoning_config=None,
+        )
+
+        assert result == "second-response"
+        assert seen == [10.0, 3.0]
+
+    @pytest.mark.asyncio
+    async def test_async_candidates_share_one_monotonic_timeout_budget(self, monkeypatch):
+        """The async configured chain has the same aggregate deadline."""
+        from agent import auxiliary_client as ac
+
+        now = [100.0]
+        seen = []
+
+        def chain(_task, _failed, **kwargs):
+            excluded = kwargs.get("excluded_indices", set())
+            if 0 not in excluded:
+                return object(), "first", "fallback_chain[0](first)"
+            if 1 not in excluded:
+                return object(), "second", "fallback_chain[1](second)"
+            return None, None, ""
+
+        async def candidate(*_args, **kwargs):
+            seen.append(kwargs["effective_timeout"])
+            if len(seen) == 1:
+                now[0] += 7.0
+                raise TimeoutError("first candidate timed out")
+            return "second-response"
+
+        monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(ac, "_try_configured_fallback_chain", chain)
+        monkeypatch.setattr(ac, "_to_async_client", lambda client, model, **kwargs: (client, model))
+        monkeypatch.setattr(ac, "_call_fallback_candidate_async", candidate)
+
+        result = await ac._call_configured_chain_async(
+            task="compression", failed_provider="primary", failed_model=None,
+            reason="timeout", messages=[], temperature=None, max_tokens=None,
+            tools=None, effective_timeout=10.0, effective_extra_body={},
+            reasoning_config=None,
+        )
+
+        assert result == "second-response"
+        assert seen == [10.0, 3.0]

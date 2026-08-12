@@ -54,8 +54,13 @@ def test_routing_auto_inherits_parent_and_downgrades_codex_app_server():
 
 def test_routing_to_different_model_marks_routed_and_resolves_credentials():
     agent = _FakeAgent()
+    chain = [
+        {"provider": "deepseek", "model": "deepseek-v4-flash"},
+        {"provider": "openai-codex", "model": "gpt-5.6-sol"},
+    ]
     cfg = {"auxiliary": {"background_review": {
         "provider": "openrouter", "model": "google/gemini-3-flash-preview",
+        "fallback_chain": chain,
     }}}
     fake_rp = {
         "provider": "openrouter", "api_key": "or-key",
@@ -74,6 +79,7 @@ def test_routing_to_different_model_marks_routed_and_resolves_credentials():
     assert rt["credential_pool"] == "routed-pool"
     assert rt["request_overrides"] == {"extra_body": {"store": False}}
     assert rt["max_tokens"] == 2048
+    assert rt["fallback_chain"] == chain
 
 
 def test_unrouted_runtime_keeps_parent_pool_and_overrides():

@@ -28,6 +28,7 @@ PRs #9850, #9934, #7536):
 import asyncio
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -39,6 +40,7 @@ from gateway.run import (
     _auto_continue_freshness_window,
     _coerce_gateway_timestamp,
     _is_fresh_gateway_interruption,
+    _interactive_resume_waits_for_user,
     _last_transcript_timestamp,
     _should_clear_resume_pending_after_turn,
     build_resume_recovery_note,
@@ -312,6 +314,21 @@ class TestResumePendingSystemNote:
         assert "skip any unfinished work" not in note
         # But still guards against re-running already-recorded tool calls.
         assert "already appear in the history" in note
+
+    def test_interactive_resume_waits_by_default(self):
+        adapter = SimpleNamespace(interactive_resume=True)
+        assert _interactive_resume_waits_for_user(adapter, {"agent": {}}) is True
+
+    @pytest.mark.parametrize("value", [True, "true", "on", 1])
+    def test_interactive_auto_continue_can_be_enabled(self, value):
+        adapter = SimpleNamespace(interactive_resume=True)
+        config = {"agent": {"gateway_auto_continue_interactive": value}}
+        assert _interactive_resume_waits_for_user(adapter, config) is False
+
+    def test_noninteractive_adapter_never_waits_for_user(self):
+        adapter = SimpleNamespace(interactive_resume=False)
+        config = {"agent": {"gateway_auto_continue_interactive": False}}
+        assert _interactive_resume_waits_for_user(adapter, config) is False
 
 
     def test_resume_pending_fires_without_tool_tail(self):

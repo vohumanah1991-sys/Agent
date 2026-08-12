@@ -45,6 +45,7 @@ import logging
 import os
 import re
 import struct
+import subprocess
 import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -133,6 +134,80 @@ _BLOCKED_TYPE_PATTERNS = [
     re.compile(r"\brm\s+-rf\s+/\s*$", re.IGNORECASE),
     re.compile(r":\s*\(\)\s*\{\s*:\|:\s*&\s*\}", re.IGNORECASE),  # fork bomb
 ]
+
+# Desktop automation must never substitute for the headless terminal tool.
+# A misplaced ``type`` + ``key(return)`` pair in a terminal emulator becomes
+# arbitrary command execution in the operator's visible shell. Keep captures
+# and window listing available for diagnosis, but hard-block mutations.
+_TERMINAL_APP_NAMES = frozenset({
+    "terminal", "terminal.app", "iterm", "iterm2", "iterm.app",
+    "ghostty", "warp", "wezterm", "alacritty", "kitty",
+    "windows terminal", "gnome-terminal", "konsole", "xterm", "mintty",
+})
+
+
+def _looks_like_terminal_app(value: object) -> bool:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return False
+    basename = os.path.basename(raw.rstrip("/"))
+    return raw in _TERMINAL_APP_NAMES or basename in _TERMINAL_APP_NAMES
+
+
+def _terminal_process_name(pid: Any) -> Optional[str]:
+    """Return process metadata for *pid*, or None when unavailable."""
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+        result = subprocess.run(
+            ["ps", "-p", str(pid_int), "-o", "comm="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        value = (result.stdout or "").strip()
+        return value or None
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _backend_terminal_target_state(backend: Any) -> Optional[bool]:
+    """Return whether the backend's actual input target is a terminal.
+
+    Native input actions route to the backend's capture/focus target, not the
+    optional ``app``/``pid`` supplied to this public tool call.  Inspect that
+    authoritative target so callers cannot omit or spoof metadata to redirect
+    a terminal mutation past the guard.
+    """
+    pid = getattr(backend, "_active_pid", None)
+    if pid is not None:
+        process_name = _terminal_process_name(pid)
+        if process_name is not None:
+            return _looks_like_terminal_app(process_name)
+    app = getattr(backend, "_last_app", None)
+    if app:
+        return _looks_like_terminal_app(app)
+    if pid is not None:
+        # A backend says it has an active target but it cannot be verified.
+        # Text/key injection fails closed; pointer operations are blocked by
+        # the caller below only when the actual target is known to be terminal.
+        return None
+    return False
+
+
+def _terminal_mutation_block(action: str) -> str:
+    return json.dumps({
+        "error": "computer_use mutation of terminal emulators is hard-blocked",
+        "code": "terminal_ui_mutation_blocked",
+        "hint": (
+            "Use the headless terminal tool for shell commands. "
+            "Terminal/iTerm may only be captured or listed."
+        ),
+        "action": action,
+    })
 
 
 def _is_blocked_type(text: str) -> Optional[str]:
@@ -505,6 +580,17 @@ def handle_computer_use(args: Dict[str, Any], **kwargs) -> Any:
         with _backend_lock:
             call_lock = _backend_call_locks.setdefault(session_id, threading.RLock())
         with call_lock:
+            # Capture/focus and native input share this lock. Inspect the
+            # backend target immediately before dispatch so another turn in
+            # the same session cannot retarget a safe app to Terminal between
+            # the check and a type/key/click operation.
+            if action in _DESTRUCTIVE_ACTIONS:
+                terminal_target = _backend_terminal_target_state(backend)
+                if terminal_target is True or (
+                    terminal_target is None
+                    and action in {"type", "key", "set_value"}
+                ):
+                    return _terminal_mutation_block(action)
             return _dispatch(backend, action, args)
     except Exception as e:
         logger.exception("computer_use %s failed", action)

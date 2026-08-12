@@ -188,6 +188,101 @@ def _command_token_index(segment: list[str]) -> Optional[int]:
     return None
 
 
+def _hermes_cli_arguments(segment: list[str]) -> Optional[list[str]]:
+    """Return Hermes CLI arguments for direct and supported wrapper invocations.
+
+    The terminal guard must inspect what the shell will execute, not merely a
+    caller-facing spelling of ``hermes``.  Keep this deliberately narrow:
+    direct ``hermes``, ``env ... hermes``, ``uv run hermes``, and Python's
+    canonical module launcher are command forms we own; unrelated Python,
+    uv, and env commands remain outside this guard.
+    """
+    index = _command_token_index(segment)
+    if index is None:
+        return None
+    executable = Path(segment[index]).name.lower()
+    arguments = segment[index + 1 :]
+
+    if executable == "env":
+        while arguments:
+            token = arguments.pop(0)
+            if token == "--":
+                break
+            if token in {"-u", "--unset"}:
+                if arguments:
+                    arguments.pop(0)
+                continue
+            if token.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+                continue
+            executable = Path(token).name.lower()
+            break
+        else:
+            return None
+
+    if executable == "uv":
+        while arguments and arguments[0].startswith("-"):
+            arguments.pop(0)
+        if not arguments or arguments.pop(0).lower() != "run":
+            return None
+        while arguments and arguments[0].startswith("-"):
+            arguments.pop(0)
+        if not arguments:
+            return None
+        executable = Path(arguments.pop(0)).name.lower()
+
+    if executable in {"hermes", "hermes.exe"}:
+        return arguments
+
+    if executable.startswith("python"):
+        while arguments:
+            token = arguments.pop(0)
+            if token in {"-m", "--module"}:
+                if arguments and arguments.pop(0) == "hermes_cli.main":
+                    return arguments
+                return None
+            if token.startswith("-"):
+                continue
+            return None
+    return None
+
+
+def _skip_hermes_global_options(arguments: list[str]) -> list[str]:
+    """Drop the Hermes global options which can precede a subcommand."""
+    arguments = list(arguments)
+    while arguments and arguments[0].startswith("-"):
+        option = arguments.pop(0)
+        if option in {"--profile", "-p"} and arguments:
+            arguments.pop(0)
+    return arguments
+
+
+def contains_hermes_update_command(command: str) -> bool:
+    """Return True for executed Hermes update commands, including wrappers."""
+    for segment in _iter_command_segments(command):
+        arguments = _hermes_cli_arguments(segment)
+        if arguments is None:
+            continue
+        arguments = _skip_hermes_global_options(arguments)
+        if arguments and arguments[0].lower() == "update":
+            return True
+    return False
+
+
+def _contains_wrapped_hermes_gateway_lifecycle(command: str) -> bool:
+    for segment in _iter_command_segments(command):
+        arguments = _hermes_cli_arguments(segment)
+        if arguments is None:
+            continue
+        arguments = _skip_hermes_global_options(arguments)
+        if (
+            len(arguments) >= 2
+            and arguments[0].lower() == "gateway"
+            and arguments[1].lower() in {"restart", "stop"}
+        ):
+            return True
+    return False
+
+
 def contains_launchctl_submit_command(command: str) -> bool:
     """Detect an executed ``launchctl submit``/``bootstrap``, not quoted text.
 
@@ -302,7 +397,7 @@ def _direct_lifecycle_scan(command: str) -> bool:
     """Pure-string direct scans: lifecycle regex (data-exempted) + submit."""
     return _lifecycle_command_scan_with_data_exemption(
         command
-    ) or contains_launchctl_submit_command(command)
+    ) or contains_launchctl_submit_command(command) or _contains_wrapped_hermes_gateway_lifecycle(command)
 
 
 def _expand_candidate_path(candidate: str) -> Optional[Path]:
@@ -508,8 +603,9 @@ def _contains_unsafe_gateway_action(
     depth: int,
     visited: set[Path],
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+    direct_scan: Callable[[str], bool] = _direct_lifecycle_scan,
 ) -> bool:
-    if _direct_lifecycle_scan(command):
+    if direct_scan(command):
         return True
     if depth >= _MAX_REFERENCED_SCRIPT_DEPTH:
         return True
@@ -521,6 +617,7 @@ def _contains_unsafe_gateway_action(
             depth=depth + 1,
             visited=visited,
             read_remote_script=read_remote_script,
+            direct_scan=direct_scan,
         ):
             return True
 
@@ -559,6 +656,7 @@ def _contains_unsafe_gateway_action(
             depth=depth + 1,
             visited=visited,
             read_remote_script=read_remote_script,
+            direct_scan=direct_scan,
         ):
             return True
     return False
@@ -610,6 +708,27 @@ def contains_gateway_lifecycle_command_or_referenced_script(
             return contains_gateway_lifecycle_command(
                 command
             ) or contains_launchctl_submit_command(command)
+
+
+def contains_hermes_update_command_or_referenced_script(
+    command: str,
+    *,
+    cwd: Optional[str] = None,
+    read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+) -> bool:
+    """Detect Hermes updates in direct commands or bounded nested scripts."""
+    try:
+        return _contains_unsafe_gateway_action(
+            command,
+            cwd=cwd,
+            depth=0,
+            visited=set(),
+            read_remote_script=read_remote_script,
+            direct_scan=contains_hermes_update_command,
+        )
+    except Exception:
+        logger.warning("Hermes update referenced-script walk failed", exc_info=True)
+        return contains_hermes_update_command(command)
 
 
 

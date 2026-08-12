@@ -99,6 +99,52 @@ If you're considering adding a CLI lane, open an issue describing the specific C
 
 The historical issue for this is [#19931](https://github.com/NousResearch/hermes-agent/issues/19931) and the closed-not-merged Codex-specific PR [#19924](https://github.com/NousResearch/hermes-agent/pull/19924) — those describe the original architecture proposal but didn't land a runner.
 
+## Adaptive graph recovery
+
+Kanban can optionally turn a recoverable worker block into a new control-plane
+card for a supervisor profile:
+
+```yaml
+kanban:
+  adaptive_supervisor:
+    enabled: true
+    assignee: devintegrator
+    boards: [dev-team]
+    skills: [tristar/dev-team]
+    eligible_block_kinds: [recoverable, transient]
+    max_per_tick: 3
+    max_runtime_seconds: 1800
+    max_block_age_seconds: 3600
+    max_recovery_cycles: 2
+```
+
+The dispatcher re-reads this section every tick. `boards` is an exact allowlist;
+an empty list matches no board. Setting `enabled: false` stops new recovery-card
+creation without a restart; it does not cancel already-created or in-flight cards.
+Only blocks newer than `max_block_age_seconds` are eligible, so enabling the
+feature does not fan out a historical backlog. `max_recovery_cycles` is a
+monotonic per-source-task ceiling independent of worker-supplied fingerprints.
+For each newly blocked eligible run, the dispatcher creates at most one
+idempotent `[SUPERVISOR]` card. That control-plane worker receives the blocked
+task/run evidence and may create, assign, or link a
+repair → fresh review → security/domain review → test → integration continuation.
+It must not implement product code itself.
+
+`needs_input` and `capability` are deliberately excluded: credentials, operator
+decisions, missing access, money, legal actions, production mutations, and other
+human gates remain blocked. `dependency` blocks already route through the
+parent-gating machinery and do not need a supervisor. Recoverable workers should
+include a stable failure `fingerprint` when calling `kanban_block`: repeating it
+counts as no progress, while a changed failure class resets recurrence accounting.
+Supervisor cards never recursively supervise themselves, and the existing
+block-recurrence/circuit-breaker limits still stop no-progress loops.
+
+Ordinary reviewer findings should use the first-class same-card review lifecycle:
+`kanban_request_changes` automatically restores the original implementer, and a
+later `kanban_request_review` restores the recorded reviewer. New cards are for
+new specialists, invalidated downstream gates, integration reconciliation, or a
+fresh independent artifact—not for duplicating that built-in repair loop.
+
 ## Failure modes the dispatcher handles
 
 So lane authors don't have to reimplement these:

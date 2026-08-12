@@ -3889,21 +3889,24 @@ def _normalize_chain_label(provider: str) -> str:
     return _AUX_UNHEALTHY_LABEL_ALIASES.get(p, p)
 
 
-def _mark_provider_unhealthy(provider: str, ttl: Optional[float] = None) -> None:
-    """Mark ``provider`` as recently-402'd, hidden from chain iteration
-    until the TTL expires. Called from the payment-fallback branches in
-    ``call_llm`` and ``acall_llm`` after a confirmed payment error.
-    """
+def _mark_provider_unhealthy(
+    provider: str,
+    ttl: Optional[float] = None,
+    *,
+    reason: str = "payment / credit error",
+) -> None:
+    """Temporarily hide an unavailable provider from fallback iteration."""
     label = _normalize_chain_label(provider)
     if not label:
         return
     expires_at = time.time() + (ttl if ttl is not None else _AUX_UNHEALTHY_TTL_SECONDS)
     _aux_unhealthy_until[label] = expires_at
     logger.warning(
-        "Auxiliary: marking %s unhealthy for %ds (payment / credit error). "
+        "Auxiliary: marking %s unhealthy for %ds (%s). "
         "Subsequent auxiliary calls will skip it until %s.",
         label,
         int(ttl if ttl is not None else _AUX_UNHEALTHY_TTL_SECONDS),
+        reason,
         time.strftime("%H:%M:%S", time.localtime(expires_at)),
     )
 
@@ -3924,18 +3927,44 @@ def _is_provider_unhealthy(label: str) -> bool:
     return True
 
 
+def _retry_after_seconds(exc: Exception) -> Optional[float]:
+    """Return a bounded Retry-After delay from a provider exception."""
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None:
+        headers = getattr(exc, "headers", None)
+    raw = None
+    if headers is not None:
+        try:
+            raw = headers.get("retry-after") or headers.get("Retry-After")
+        except Exception:
+            raw = None
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except (TypeError, ValueError):
+        try:
+            from email.utils import parsedate_to_datetime
+
+            retry_at = parsedate_to_datetime(str(raw).strip())
+            if retry_at.tzinfo is None:
+                from datetime import timezone
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = retry_at.timestamp() - time.time()
+        except Exception:
+            return None
+    return max(1.0, min(seconds, 86400.0))
+
+
 def _log_skip_unhealthy(label: str, task: Optional[str] = None) -> None:
-    """Emit a single info-level log per minute when we skip an unhealthy
-    provider. Avoids spamming the log on bursty sessions while still
-    giving the user a trail.
-    """
+    """Log provider cooldown skips without spamming bursty sessions."""
     now = time.time()
     last = _aux_unhealthy_logged_at.get(label, 0.0)
     if now - last >= 60:
         _aux_unhealthy_logged_at[label] = now
         expires_at = _aux_unhealthy_until.get(label, now)
         logger.info(
-            "Auxiliary %s: skipping %s (recently returned payment error, retry in %ds)",
+            "Auxiliary %s: skipping %s (temporarily unhealthy, retry in %ds)",
             task or "call", label, max(0, int(expires_at - now)),
         )
 
@@ -4907,6 +4936,7 @@ def _call_fallback_candidate_sync(
     effective_timeout: float,
     effective_extra_body: dict,
     reasoning_config: Optional[dict],
+    chain_deadline: Optional[float] = None,
 ) -> Optional[Any]:
     """Call one fallback candidate with stale-credential recovery.
 
@@ -4923,16 +4953,19 @@ def _call_fallback_candidate_sync(
     expired token), mark the provider unhealthy and return ``None`` so the
     caller can continue to the next fallback layer. Non-auth errors raise.
 
-    ``effective_timeout`` is the task-level deadline; a configured-chain
-    candidate with its own ``timeout`` entry gets that instead, so a
-    fallback tuned differently from the primary is allowed its own budget
-    (#62452).
+    ``effective_timeout`` is bounded by the configured chain's remaining
+    monotonic budget. A candidate-specific timeout may further reduce that
+    budget but may never reset or extend it.
     """
+    if chain_deadline is not None:
+        effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+    if effective_timeout <= 0:
+        return None
     fb_timeout = _fallback_entry_timeout(task, fb_label)
-    if fb_timeout is not None and fb_timeout != effective_timeout:
+    if fb_timeout is not None and fb_timeout < effective_timeout:
         logger.info(
-            "Auxiliary %s: %s using its configured timeout %.0fs "
-            "(task-level was %.0fs)",
+            "Auxiliary %s: %s capped at configured timeout %.0fs "
+            "(chain budget remaining %.0fs)",
             task or "call", fb_label, fb_timeout, effective_timeout,
         )
         effective_timeout = fb_timeout
@@ -4965,6 +4998,10 @@ def _call_fallback_candidate_sync(
             destination.provider, destination.base_url
         )
         if fb_provider not in {"auto", "", None} and _refresh_provider_credentials(fb_provider):
+            if chain_deadline is not None:
+                effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+            if effective_timeout <= 0:
+                return None
             retry_client, retry_model = _get_cached_client(
                 fb_provider,
                 destination.model,
@@ -5032,13 +5069,18 @@ async def _call_fallback_candidate_async(
     effective_timeout: float,
     effective_extra_body: dict,
     reasoning_config: Optional[dict],
+    chain_deadline: Optional[float] = None,
 ) -> Optional[Any]:
     """Async mirror of :func:`_call_fallback_candidate_sync`."""
+    if chain_deadline is not None:
+        effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+    if effective_timeout <= 0:
+        return None
     fb_timeout = _fallback_entry_timeout(task, fb_label)
-    if fb_timeout is not None and fb_timeout != effective_timeout:
+    if fb_timeout is not None and fb_timeout < effective_timeout:
         logger.info(
-            "Auxiliary %s: %s using its configured timeout %.0fs "
-            "(task-level was %.0fs)",
+            "Auxiliary %s: %s capped at configured timeout %.0fs "
+            "(chain budget remaining %.0fs)",
             task or "call", fb_label, fb_timeout, effective_timeout,
         )
         effective_timeout = fb_timeout
@@ -5071,6 +5113,10 @@ async def _call_fallback_candidate_async(
             destination.provider, destination.base_url
         )
         if fb_provider not in {"auto", "", None} and _refresh_provider_credentials(fb_provider):
+            if chain_deadline is not None:
+                effective_timeout = min(effective_timeout, chain_deadline - time.monotonic())
+            if effective_timeout <= 0:
+                return None
             retry_client, retry_model = _get_cached_client(
                 fb_provider,
                 destination.model,
@@ -5120,6 +5166,168 @@ async def _call_fallback_candidate_async(
             task or "call", fb_label, fb_err,
         )
         return None
+
+
+def _fallback_label_index(label: str) -> Optional[int]:
+    match = re.match(r"fallback_chain\[(\d+)\]", label or "")
+    return int(match.group(1)) if match else None
+
+
+def _is_candidate_fallback_error(exc: Exception) -> bool:
+    return (
+        _is_auth_error(exc)
+        or _is_payment_error(exc)
+        or _is_connection_error(exc)
+        or _is_rate_limit_error(exc)
+        or _is_model_incompatible_error(exc)
+        or _is_invalid_aux_response_error(exc)
+    )
+
+
+def _cool_down_failed_candidate(
+    task: Optional[str],
+    fb_client: Any,
+    fb_model: Optional[str],
+    fb_label: str,
+    exc: Exception,
+) -> None:
+    destination = _fallback_destination(task, fb_client, fb_model, fb_label)
+    if _is_payment_error(exc):
+        _mark_provider_unhealthy(destination.provider)
+    elif _is_rate_limit_error(exc):
+        _mark_provider_unhealthy(
+            destination.provider,
+            ttl=_retry_after_seconds(exc),
+            reason="rate limit",
+        )
+    if _is_connection_error(exc):
+        try:
+            _evict_cached_client_instance(fb_client)
+        except Exception:
+            logger.debug("Auxiliary: fallback cache eviction failed", exc_info=True)
+
+
+def _call_configured_chain_sync(
+    *,
+    task: Optional[str],
+    failed_provider: str,
+    failed_model: Optional[str],
+    reason: str,
+    messages: list,
+    temperature: Optional[float],
+    max_tokens: Optional[int],
+    tools: Optional[list],
+    effective_timeout: float,
+    effective_extra_body: dict,
+    reasoning_config: Optional[dict],
+) -> Optional[Any]:
+    """Exhaust a task's configured fallbacks in declaration order."""
+    excluded: set[int] = set()
+    deadline = time.monotonic() + max(0.0, effective_timeout)
+    while task:
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            logger.info("Auxiliary %s: configured fallback chain budget exhausted", task)
+            return None
+        call_kwargs: Dict[str, Any] = {
+            "reason": reason,
+            "failed_model": failed_model,
+        }
+        if excluded:
+            call_kwargs["excluded_indices"] = excluded
+        fb_client, fb_model, fb_label = _try_configured_fallback_chain(
+            task, failed_provider, **call_kwargs,
+        )
+        if fb_client is None:
+            return None
+        index = _fallback_label_index(fb_label)
+        if index is not None:
+            excluded.add(index)
+        try:
+            response = _call_fallback_candidate_sync(
+                fb_client, fb_model, fb_label,
+                task=task, messages=messages, temperature=temperature,
+                max_tokens=max_tokens, tools=tools,
+                effective_timeout=remaining_timeout,
+                effective_extra_body=effective_extra_body,
+                reasoning_config=reasoning_config,
+                chain_deadline=deadline,
+            )
+        except Exception as exc:
+            if not _is_candidate_fallback_error(exc):
+                raise
+            _cool_down_failed_candidate(task, fb_client, fb_model, fb_label, exc)
+            logger.info(
+                "Auxiliary %s: configured candidate %s failed (%s), continuing chain",
+                task, fb_label, exc,
+            )
+            continue
+        if response is not None:
+            return response
+    return None
+
+
+async def _call_configured_chain_async(
+    *,
+    task: Optional[str],
+    failed_provider: str,
+    failed_model: Optional[str],
+    reason: str,
+    messages: list,
+    temperature: Optional[float],
+    max_tokens: Optional[int],
+    tools: Optional[list],
+    effective_timeout: float,
+    effective_extra_body: dict,
+    reasoning_config: Optional[dict],
+) -> Optional[Any]:
+    """Async mirror of :func:`_call_configured_chain_sync`."""
+    excluded: set[int] = set()
+    deadline = time.monotonic() + max(0.0, effective_timeout)
+    while task:
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            logger.info("Auxiliary %s (async): configured fallback chain budget exhausted", task)
+            return None
+        call_kwargs: Dict[str, Any] = {
+            "reason": reason,
+            "failed_model": failed_model,
+        }
+        if excluded:
+            call_kwargs["excluded_indices"] = excluded
+        fb_client, fb_model, fb_label = _try_configured_fallback_chain(
+            task, failed_provider, **call_kwargs,
+        )
+        if fb_client is None:
+            return None
+        index = _fallback_label_index(fb_label)
+        if index is not None:
+            excluded.add(index)
+        async_fb, async_fb_model = _to_async_client(
+            fb_client, fb_model or "", is_vision=(task == "vision")
+        )
+        try:
+            response = await _call_fallback_candidate_async(
+                async_fb, async_fb_model or fb_model, fb_label,
+                task=task, messages=messages, temperature=temperature,
+                max_tokens=max_tokens, tools=tools,
+                effective_timeout=remaining_timeout,
+                effective_extra_body=effective_extra_body,
+                reasoning_config=reasoning_config,
+                chain_deadline=deadline,
+            )
+        except Exception as exc:
+            if not _is_candidate_fallback_error(exc):
+                raise
+            _cool_down_failed_candidate(task, fb_client, fb_model, fb_label, exc)
+            logger.info(
+                "Auxiliary %s (async): configured candidate %s failed (%s), continuing chain",
+                task, fb_label, exc,
+            )
+            continue
+        if response is not None:
+            return response
+    return None
 
 
 def _try_payment_fallback(
@@ -5346,6 +5554,7 @@ def _try_configured_fallback_chain(
     failed_provider: str,
     reason: str = "error",
     failed_model: Optional[str] = None,
+    excluded_indices: Optional[set[int]] = None,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Try user-configured fallback_chain for a specific auxiliary task.
 
@@ -5403,12 +5612,19 @@ def _try_configured_fallback_chain(
     )
     tried = []
     min_ctx = _task_minimum_context_length(task)
+    excluded = excluded_indices or set()
 
     for i, entry in enumerate(chain):
+        if i in excluded:
+            continue
         if not isinstance(entry, dict):
             continue
         fb_provider = str(entry.get("provider", "")).strip()
         if not fb_provider:
+            continue
+        if _is_provider_unhealthy(fb_provider):
+            _log_skip_unhealthy(fb_provider, task)
+            tried.append(f"fallback_chain[{i}]({fb_provider}) (unhealthy)")
             continue
         fb_model_raw = str(entry.get("model", "")).strip()
         if should_skip_candidate(
@@ -8992,7 +9208,32 @@ def _call_llm_impl(
         resolved_api_mode = api_mode
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
+    effective_timeout = _effective_aux_timeout(task, timeout)
     effective_provider = resolved_provider
+
+    explicit_provider = (resolved_provider or "").strip().lower()
+    if (
+        not stream
+        and task
+        and explicit_provider not in {"", "auto", "custom"}
+        and _is_provider_unhealthy(explicit_provider)
+    ):
+        _log_skip_unhealthy(explicit_provider, task)
+        cooled_resp = _call_configured_chain_sync(
+            task=task,
+            failed_provider=explicit_provider,
+            failed_model=None,
+            reason="provider cooldown",
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            effective_timeout=effective_timeout,
+            effective_extra_body=effective_extra_body,
+            reasoning_config=reasoning_config,
+        )
+        if cooled_resp is not None:
+            return cooled_resp
 
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
@@ -9073,7 +9314,6 @@ def _call_llm_impl(
                 f"No LLM provider configured for task={task} provider={resolved_provider}. "
                 f"Run: hermes setup")
 
-    effective_timeout = _effective_aux_timeout(task, timeout)
     request_provider = effective_provider or resolved_provider
     _set_relay_auxiliary_route(
         request_provider,
@@ -9555,6 +9795,13 @@ def _call_llm_impl(
                 )
             elif _is_rate_limit_error(first_err):
                 reason = "rate limit"
+                _mark_provider_unhealthy(
+                    _recoverable_pool_provider(
+                        resolved_provider, client, main_runtime=main_runtime
+                    ) or resolved_provider,
+                    ttl=_retry_after_seconds(first_err),
+                    reason=reason,
+                )
             elif _is_model_incompatible_error(first_err):
                 reason = "model incompatible with route"
             elif _is_invalid_aux_response_error(first_err):
@@ -9578,25 +9825,33 @@ def _call_llm_impl(
             #   2. For auto: top-level main fallback_providers/fallback_model
             #   3. For auto: built-in auxiliary discovery chain
             #   4. For explicit aux providers: main agent model safety net
+            configured_resp = _call_configured_chain_sync(
+                task=task,
+                failed_provider=resolved_provider or "auto",
+                failed_model=_chain_failed_model,
+                reason=reason,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                effective_timeout=effective_timeout,
+                effective_extra_body=effective_extra_body,
+                reasoning_config=reasoning_config,
+            )
+            if configured_resp is not None:
+                return configured_resp
+
             fb_client, fb_model, fb_label = (None, None, "")
             if is_auto:
-                fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-                    task, resolved_provider or "auto", reason=reason,
-                    failed_model=_chain_failed_model)
-                if fb_client is None:
-                    fb_client, fb_model, fb_label = _try_main_fallback_chain(
-                        task, resolved_provider or "auto", reason=reason)
+                fb_client, fb_model, fb_label = _try_main_fallback_chain(
+                    task, resolved_provider or "auto", reason=reason)
                 if fb_client is None:
                     fb_client, fb_model, fb_label = _try_payment_fallback(
                         resolved_provider, task, reason=reason)
             else:
-                fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-                    task, resolved_provider or "auto", reason=reason,
+                fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
+                    resolved_provider, task, reason=reason,
                     failed_model=_chain_failed_model)
-                if fb_client is None:
-                    fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
-                        resolved_provider, task, reason=reason,
-                        failed_model=_chain_failed_model)
 
             if fb_client is not None:
                 fb_resp = _call_fallback_candidate_sync(
@@ -9608,9 +9863,7 @@ def _call_llm_impl(
                     reasoning_config=reasoning_config)
                 if fb_resp is not None:
                     return fb_resp
-                # The candidate had a stale/unrefreshable credential and was
-                # quarantined — walk the discovery chain once more; unhealthy
-                # entries are skipped so the next viable candidate serves.
+                # A non-configured discovery candidate had stale credentials.
                 fb_client, fb_model, fb_label = _try_payment_fallback(
                     resolved_provider, task, reason="stale fallback credential")
                 if fb_client is not None:
@@ -9770,7 +10023,31 @@ async def _async_call_llm_impl(
         task, provider, model, base_url, api_key)
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
+    effective_timeout = _effective_aux_timeout(task, timeout)
     effective_provider = resolved_provider
+
+    explicit_provider = (resolved_provider or "").strip().lower()
+    if (
+        task
+        and explicit_provider not in {"", "auto", "custom"}
+        and _is_provider_unhealthy(explicit_provider)
+    ):
+        _log_skip_unhealthy(explicit_provider, task)
+        cooled_resp = await _call_configured_chain_async(
+            task=task,
+            failed_provider=explicit_provider,
+            failed_model=None,
+            reason="provider cooldown",
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            effective_timeout=effective_timeout,
+            effective_extra_body=effective_extra_body,
+            reasoning_config=reasoning_config,
+        )
+        if cooled_resp is not None:
+            return cooled_resp
 
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
@@ -9847,7 +10124,6 @@ async def _async_call_llm_impl(
                 f"No LLM provider configured for task={task} provider={resolved_provider}. "
                 f"Run: hermes setup")
 
-    effective_timeout = _effective_aux_timeout(task, timeout)
     request_provider = effective_provider or resolved_provider
     _set_relay_auxiliary_route(
         request_provider,
@@ -10207,6 +10483,13 @@ async def _async_call_llm_impl(
                 )
             elif _is_rate_limit_error(first_err):
                 reason = "rate limit"
+                _mark_provider_unhealthy(
+                    _recoverable_pool_provider(
+                        resolved_provider, client, main_runtime=main_runtime
+                    ) or resolved_provider,
+                    ttl=_retry_after_seconds(first_err),
+                    reason=reason,
+                )
             elif _is_model_incompatible_error(first_err):
                 reason = "model incompatible with route"
             elif _is_invalid_aux_response_error(first_err):
@@ -10230,28 +10513,35 @@ async def _async_call_llm_impl(
             #   2. For auto: top-level main fallback_providers/fallback_model
             #   3. For auto: built-in auxiliary discovery chain
             #   4. For explicit aux providers: main agent model safety net
+            configured_resp = await _call_configured_chain_async(
+                task=task,
+                failed_provider=resolved_provider or "auto",
+                failed_model=_chain_failed_model,
+                reason=reason,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                effective_timeout=effective_timeout,
+                effective_extra_body=effective_extra_body,
+                reasoning_config=reasoning_config,
+            )
+            if configured_resp is not None:
+                return configured_resp
+
             fb_client, fb_model, fb_label = (None, None, "")
             if is_auto:
-                fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-                    task, resolved_provider or "auto", reason=reason,
-                    failed_model=_chain_failed_model)
-                if fb_client is None:
-                    fb_client, fb_model, fb_label = _try_main_fallback_chain(
-                        task, resolved_provider or "auto", reason=reason)
+                fb_client, fb_model, fb_label = _try_main_fallback_chain(
+                    task, resolved_provider or "auto", reason=reason)
                 if fb_client is None:
                     fb_client, fb_model, fb_label = _try_payment_fallback(
                         resolved_provider, task, reason=reason)
             else:
-                fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-                    task, resolved_provider or "auto", reason=reason,
+                fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
+                    resolved_provider, task, reason=reason,
                     failed_model=_chain_failed_model)
-                if fb_client is None:
-                    fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
-                        resolved_provider, task, reason=reason,
-                        failed_model=_chain_failed_model)
 
             if fb_client is not None:
-                # Convert sync fallback client to async
                 async_fb, async_fb_model = _to_async_client(
                     fb_client, fb_model or "", is_vision=(task == "vision")
                 )
@@ -10264,8 +10554,7 @@ async def _async_call_llm_impl(
                     reasoning_config=reasoning_config)
                 if fb_resp is not None:
                     return fb_resp
-                # Stale/unrefreshable candidate credential — quarantined; walk
-                # the discovery chain once more (unhealthy entries skipped).
+                # A non-configured discovery candidate had stale credentials.
                 fb_client, fb_model, fb_label = _try_payment_fallback(
                     resolved_provider, task, reason="stale fallback credential")
                 if fb_client is not None:

@@ -69,6 +69,7 @@ def _resolve_review_runtime(agent: Any) -> Dict[str, Any]:
         "command": getattr(agent, "acp_command", None),
         "args": list(getattr(agent, "acp_args", []) or []),
         "routed": False,
+        "fallback_chain": [],
     }
     try:
         from hermes_cli.config import load_config_readonly
@@ -77,6 +78,11 @@ def _resolve_review_runtime(agent: Any) -> Dict[str, Any]:
         return parent
     aux = cfg.get("auxiliary", {}) if isinstance(cfg.get("auxiliary"), dict) else {}
     task = aux.get("background_review", {}) if isinstance(aux.get("background_review"), dict) else {}
+    fallback_chain = [
+        dict(entry) for entry in (task.get("fallback_chain") or [])
+        if isinstance(entry, dict) and entry.get("provider") and entry.get("model")
+    ]
+    parent["fallback_chain"] = fallback_chain
     task_provider = (str(task.get("provider", "")).strip() or None)
     task_model = (str(task.get("model", "")).strip() or None)
     task_base_url = (str(task.get("base_url", "")).strip() or None)
@@ -105,6 +111,7 @@ def _resolve_review_runtime(agent: Any) -> Dict[str, Any]:
             "command": rp.get("command"),
             "args": list(rp.get("args") or []),
             "routed": True,
+            "fallback_chain": fallback_chain,
         }
     except Exception as e:
         logger.debug("background-review aux routing failed (%s); using main model", e)
@@ -820,6 +827,7 @@ def _run_review_in_thread(
                 api_key=_rt.get("api_key") or None,
                 credential_pool=_rt.get("credential_pool"),
                 request_overrides=_rt.get("request_overrides") or {},
+                fallback_model=_rt.get("fallback_chain") or None,
                 parent_session_id=agent.session_id,
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
