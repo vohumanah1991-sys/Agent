@@ -1049,6 +1049,8 @@ class GatewayKanbanWatchersMixin:
                         boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
                     seen = set()
                     for meta in boards:
+                        if not _board_automation_enabled(meta):
+                            continue
                         slug = meta.get("slug") or _kb.DEFAULT_BOARD
                         try:
                             db_path = str(_kb.kanban_db_path(slug).resolve())
