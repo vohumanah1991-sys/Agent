@@ -70,7 +70,7 @@ import {
 } from '../tab-selection'
 
 import { type DoubleTapContext, startPaneDrag } from './drag-session'
-import { forceLoneHeaderForPanes } from './lone-header'
+import { forceLoneHeaderForPanes, showRevealEdge } from './lone-header'
 import { useActiveTabVisible } from './tab-strip-scroll'
 import { paneChrome } from './track-model'
 
@@ -336,6 +336,13 @@ export function TreeGroup({
   // (insertAtGroup pins headerHidden false), the main tab's context menu
   // hides it, and full-page views veto it via paneChrome.headerVeto.
 
+  // ...which left an explicitly hidden header with NO way back (see
+  // `showRevealEdge`). The TOP EDGE is it, as `model.ts` has documented since
+  // the flag was added: double-click reveals the header, right-click opens the
+  // zone menu. A flex CHILD, not an overlay — 6px the content is laid out
+  // below, rather than 6px of the content's own top row swallowed.
+  const revealEdge = showRevealEdge({ headerHidden: node.headerHidden, isEmpty, minimized: node.minimized })
+
   return (
     <div
       className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-(--ui-editor-surface-background)"
@@ -590,6 +597,31 @@ export function TreeGroup({
               </span>
             )}
           </PaneTabStrip>
+        </ZoneMenu>
+      )}
+
+      {/* Reveal edge: the only affordance a header-hidden zone has left (see
+          `revealEdge`). Double-click brings the header back; right-click opens
+          the zone menu, so Close is reachable without it. */}
+      {revealEdge && (
+        <ZoneMenu {...zoneMenu}>
+          <button
+            aria-label={t.zones.showHeader}
+            className="h-1.5 w-full shrink-0 cursor-pointer transition-colors hover:bg-(--ui-accent)/40"
+            // DOUBLE-click for the mouse, mirroring the gesture that hid the
+            // header — a single click would fire while aiming at the content
+            // row 6px below. The keyboard has no such aim problem, so Enter /
+            // Space reveal outright.
+            onDoubleClick={() => setTreeGroupHeaderHidden(node.id, false)}
+            onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                setTreeGroupHeaderHidden(node.id, false)
+              }
+            }}
+            title={t.zones.showHeader}
+            type="button"
+          />
         </ZoneMenu>
       )}
 

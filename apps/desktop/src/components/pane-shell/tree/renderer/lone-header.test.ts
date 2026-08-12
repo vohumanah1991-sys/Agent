@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { forceLoneHeaderForPanes } from './lone-header'
+import { forceLoneHeaderForPanes, showRevealEdge } from './lone-header'
 
 describe('forceLoneHeaderForPanes', () => {
   const chrome =
@@ -33,5 +33,29 @@ describe('forceLoneHeaderForPanes', () => {
 
   it('leaves standing side chrome (files / sessions) headerless', () => {
     expect(forceLoneHeaderForPanes(['files'], chrome('right'), noCollapse)).toBe(false)
+  })
+})
+
+describe('showRevealEdge', () => {
+  // The trap this exists for: hiding the header takes the tab strip — and with
+  // it the only host of the zone menu — so a preview / Browser zone was left
+  // with no tab, no ✕ and no menu, closeable only by ⌘W or a layout reset.
+  it('offers the edge to a zone whose header was explicitly hidden', () => {
+    expect(showRevealEdge({ headerHidden: true, isEmpty: false })).toBe(true)
+  })
+
+  // A contextual hide is not a state the user chose, and it lifts on its own
+  // (the zone gains a tab, the page closes) — no edge, no 6px of chrome.
+  it('leaves a contextually headerless zone alone', () => {
+    expect(showRevealEdge({ isEmpty: false })).toBe(false)
+    expect(showRevealEdge({ headerHidden: false, isEmpty: false })).toBe(false)
+  })
+
+  it('skips a minimized group — it IS its header, so nothing is hidden', () => {
+    expect(showRevealEdge({ headerHidden: true, isEmpty: false, minimized: true })).toBe(false)
+  })
+
+  it('skips an empty zone — its placeholder is not a covered surface', () => {
+    expect(showRevealEdge({ headerHidden: true, isEmpty: true })).toBe(false)
   })
 })
