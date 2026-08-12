@@ -17749,6 +17749,16 @@ _mount_plugin_api_routes()
 from hermes_cli.dashboard_auth.routes import router as _dashboard_auth_router  # noqa: E402
 app.include_router(_dashboard_auth_router)
 
+
+# --- HERMES_ONE_MODEL_LIBRARY_COMPAT_V1 -------------------------------------
+# Body lives in hermes_cli/hermes_one_model_library.py (D-004 extraction).
+# Keep this mount call — Hermes One clients hard-code /api/model/library
+# (plugin prefix /api/plugins/... would break them).
+from hermes_cli.hermes_one_model_library import mount_hermes_one_model_library  # noqa: E402
+
+mount_hermes_one_model_library(app)
+# --- /HERMES_ONE_MODEL_LIBRARY_COMPAT_V1 ------------------------------------
+
 mount_spa(app)
 
 
