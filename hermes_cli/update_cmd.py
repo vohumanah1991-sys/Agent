@@ -3085,7 +3085,7 @@ def _venv_launcher_ancestors(pids: list[int]) -> list[int]:
 def _leftover_pausable_gateway_pids(
     matches: list[tuple[int, str, str]],
 ) -> list[int] | None:
-    """PIDs from *matches* when every remaining venv holder is a pausable gateway.
+    """PIDs from *matches* when every remaining venv holder is pausable.
 
     ``_pause_windows_gateways_for_update()`` stops every gateway its discovery
     finds, but the venv-holder guard downstream sees the process table as it
@@ -3093,21 +3093,37 @@ def _leftover_pausable_gateway_pids(
     watchdog) inside the pause→guard window, or one started through a spawn
     path the discovery does not map, still holds venv ``.pyd`` files and
     would dead-end the update — an abort pointed at exactly the kind of
-    process the pause machinery exists to stop.
+    process the pause machinery exists to stop. A headless ``serve`` /
+    ``dashboard`` backend — e.g. a secondary profile's, which the Desktop
+    preflight now exempts — is stopped by the same updater later in the flow
+    (``_kill_stale_dashboard_processes``), so it too must not dead-end the
+    guard.
 
-    Holders are classified with the same matcher the Desktop preflight uses
-    to exempt them (``_is_pausable_gateway``), so the preflight's exemption
-    and this guard's tolerance cannot drift apart — matcher drift between
-    two views of the same process table is what produced the launcher/worker
-    dead-end fixed above. The scan captures only a 120-char cmdline prefix,
-    so the live argv is re-read where psutil allows; an unreadable argv
-    falls back to the captured prefix.
+    Holders are classified with the same shared predicate the Desktop
+    preflight uses to exempt them (``_scan_venv_blockers._is_pausable_
+    hermes_process``), so the preflight's exemption and this guard's
+    tolerance cannot drift apart — matcher drift between two views of the
+    same process table is what produced the launcher/worker dead-end fixed
+    above. The scan captures only a 120-char cmdline prefix, so the live argv
+    is re-read where psutil allows; an unreadable argv falls back to the
+    captured prefix.
 
-    Returns ``None`` when any holder is not a pausable gateway — an operator
-    REPL, a stray script, or the Desktop backend has no pause machinery
-    downstream, and the guard must keep refusing exactly as before.
+    Desktop-MANAGED ``serve``/``dashboard`` backends are excluded from the
+    pausable class inside that same shared predicate: the Desktop app marks
+    its spawned backends with ``HERMES_DESKTOP=1`` in their environment, and
+    killing one is futile (the app supervises and respawns it within seconds
+    — see ``_orphaned_desktop_backend_pids`` below for that contract, and
+    ``_kill_stale_dashboard_processes`` for the identical
+    ``HERMES_DESKTOP_CHILD_PID`` skip). A desktop-owned holder therefore
+    keeps the hard refusal; only backends the updater genuinely reaps later
+    (manually-started ones) are nominated for a stop-and-recheck here.
+
+    Returns ``None`` when any holder is not pausable — an operator REPL, a
+    stray script, or a desktop-managed backend has no stop machinery
+    downstream (or would just be respawned), and the guard must keep
+    refusing exactly as before.
     """
-    from hermes_cli._scan_venv_blockers import _is_pausable_gateway
+    from hermes_cli._scan_venv_blockers import _is_pausable_hermes_process
 
     try:
         import psutil  # type: ignore
@@ -3117,15 +3133,108 @@ def _leftover_pausable_gateway_pids(
     pids: list[int] = []
     for pid, _name, cmdline in matches:
         argv = cmdline
+        proc = None
         if psutil is not None:
             try:
-                argv = " ".join(psutil.Process(int(pid)).cmdline()) or cmdline
+                proc = psutil.Process(int(pid))
+                argv = " ".join(proc.cmdline()) or cmdline
             except Exception:
                 pass
-        if not _is_pausable_gateway(argv):
+        # _is_pausable_hermes_process folds in the desktop-managed exclusion
+        # (it refuses when *proc* is a Desktop-supervised serve/dashboard
+        # backend), so the guard and the Desktop preflight classify one argv
+        # identically via the single shared predicate.
+        if not _is_pausable_hermes_process(argv, proc):
+            # The Desktop app is still open and would respawn this backend
+            # within seconds; stopping it here is futile. Keep the hard
+            # refusal (the same contract _orphaned_desktop_backend_pids
+            # documents) — the user closes the app, which kills the backend.
             return None
         pids.append(int(pid))
     return pids
+
+
+def _capture_serve_backend_argvs(pids: list[int]) -> list[list[str]]:
+    """Read the live argv of *pids* that are headless ``serve``/``dashboard``
+    backends (excluding gateways) so they can be respawned after the update.
+
+    The venv-holder guard nominates both gateways and ``serve``/``dashboard``
+    backends for ``terminate_pid``. Gateways are brought back later by
+    ``_resume_windows_gateways_after_update`` (the pause→resume token), but
+    a manually-started ``serve`` backend — e.g. a secondary profile's, the
+    #81774 case — has no supervisor to respawn it: ``_kill_stale_dashboard_
+    processes`` restarts it only when it itself kills a *still-running* PID,
+    and by the time that reaper runs the guard has already removed the
+    backend from the process table. So we snapshot the exact argv here and
+    respawn it after the update completes.
+
+    ``_respawn_dashboard_processes`` keeps respawns detached and headless
+    (logs to ``logs/dashboard-restart.log``); on failure the caller prints
+    the manual re-launch hint. psutil/read failures simply drop the PID — a
+    backend we cannot reconstruct stays down with the manual hint.
+
+    Returns the argv lists (each its ``proc.cmdline()``), never raises.
+    """
+    from gateway.status import (
+        looks_like_pausable_hermes_process,
+        looks_like_gateway_command_line,
+    )
+
+    try:
+        import psutil  # type: ignore
+    except Exception:
+        psutil = None
+
+    argvs: list[list[str]] = []
+    if psutil is None:
+        return argvs
+    for pid in pids:
+        try:
+            raw = psutil.Process(int(pid)).cmdline()
+        except Exception:
+            continue
+        if not raw:
+            continue
+        argv_str = " ".join(str(t) for t in raw)
+        # A serve/dashboard backend (pausable) that is NOT a gateway chain.
+        if (
+            looks_like_pausable_hermes_process(argv_str)
+            and not looks_like_gateway_command_line(argv_str)
+        ):
+            argvs.append([str(t) for t in raw])
+    return argvs
+
+
+def _respawn_stopped_serve_backends(argvs: list[list[str]]) -> None:
+    """Bring back headless ``serve``/``dashboard`` backends the venv-holder
+    guard stopped, after the update has swapped the code underneath them.
+
+    Registered as an ``atexit`` handler by ``_cmd_update_impl`` right after it
+    nominates the pids (see ``_capture_serve_backend_argvs``). Because it is
+    ``atexit``-registered it also runs when the update exits early (the venv
+    guard finding a non-pausable holder, a failed install) — the backend was
+    already killed, so the least-surprise behaviour is to restore it rather
+    than leave the user's profile silently offline.
+
+    Delegates to ``hermes_cli.main._respawn_dashboard_processes``, which
+    starts each recovered argv detached and headless (output to
+    ``logs/dashboard-restart.log``); any command it fails to spawn is already
+    printed with the manual re-launch hint there. Never raises.
+    """
+    if not argvs:
+        return
+    try:
+        from hermes_cli.main import _respawn_dashboard_processes  # noqa: PLC0415
+    except Exception:
+        return
+    try:
+        failed = _respawn_dashboard_processes(argvs)
+    except Exception:
+        return
+    if failed:
+        print()
+        print("  Restart any backend not auto-restarted when you're ready:")
+        print("    hermes serve --profile <profile>   (or: hermes dashboard --port <port>)")
 
 
 def _orphaned_desktop_backend_pids(
@@ -3893,11 +4002,12 @@ def _cmd_update_impl(args, gateway_mode: bool):
         )
 
     # With gateways paused, anything still running from the venv interpreter
-    # (most commonly the Desktop app's `hermes serve` backend) will keep .pyd
-    # files locked and corrupt the dependency sync below. Refuse rather than
-    # race: killing the desktop backend is futile (the app supervises and
-    # respawns it), so the user must close the app. Deliberately NOT bypassed
-    # by plain --force: the desktop bootstrap updater passes --force to skip
+    # (a `serve` backend — e.g. a secondary profile's, which the Desktop
+    # preflight now exempts — or an operator REPL) will keep .pyd files
+    # locked and corrupt the dependency sync below. Pausable backends
+    # (gateways, serve/dashboard) are stopped here and re-checked; anything
+    # else must be closed by the user. Deliberately NOT bypassed by plain
+    # --force: the desktop bootstrap updater passes --force to skip
     # the hermes.exe shim guard above, but its lock probe only checks the shim
     # and app.asar — a non-desktop venv python holding a .pyd would sail
     # through and corrupt the sync (the exact failure this guard exists for).
@@ -3907,17 +4017,25 @@ def _cmd_update_impl(args, gateway_mode: bool):
         if _venv_holders:
             _gateway_holders = _m()._leftover_pausable_gateway_pids(_venv_holders)
             if _gateway_holders is not None:
-                # Every remaining holder is a gateway the pause machinery
-                # already owns — respawned by its supervisor inside the
-                # pause→guard window, or up through a spawn path discovery
-                # does not map. Stop them and re-check instead of
-                # dead-ending; the post-update resume (and the supervisor
-                # that respawned them) brings gateways back afterwards.
+                # Every remaining holder is a backend the updater can stop —
+                # a gateway the pause machinery owns (respawned by its
+                # supervisor inside the pause→guard window, or up through a
+                # spawn path discovery does not map), or a serve/dashboard
+                # backend that the update flow reaps at the end anyway
+                # (`_kill_stale_dashboard_processes`). Stop them and
+                # re-check instead of dead-ending; the post-update resume
+                # (and the supervisor that respawned them) brings gateways
+                # back afterwards. Headless serve/dashboard backends have no
+                # supervisor, so snapshot their argv BEFORE killing and
+                # respawn them when the update finishes (#81774).
                 from gateway.status import terminate_pid
 
                 print(
-                    f"  ⚠ {len(_gateway_holders)} gateway process(es) still "
-                    "hold the venv after the pause; stopping them"
+                    f"  ⚠ {len(_gateway_holders)} Hermes backend process(es) "
+                    "still hold the venv after the pause; stopping them"
+                )
+                _restart_serve_argvs = _m()._capture_serve_backend_argvs(
+                    _gateway_holders
                 )
                 for _pid in _gateway_holders:
                     try:
@@ -3926,6 +4044,13 @@ def _cmd_update_impl(args, gateway_mode: bool):
                         logger.debug(
                             "Could not stop leftover gateway %s: %s", _pid, exc
                         )
+                if _restart_serve_argvs:
+                    import atexit as _atexit
+
+                    _atexit.register(
+                        _m()._respawn_stopped_serve_backends,
+                        _restart_serve_argvs,
+                    )
                 _time.sleep(1.0)
                 _venv_holders = _m()._detect_venv_python_processes()
         if _venv_holders:

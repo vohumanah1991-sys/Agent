@@ -34,6 +34,59 @@ if sys.platform == "win32":
 else:
     import fcntl
 
+# Top-level flags that take a value. Used by ``_hermes_subcommand`` so that
+# in ``-m hermes_cli.main --model gpt5 serve``, ``gpt5`` is correctly
+# skipped as a flag value rather than misclassified as the subcommand.
+# ``--profile``/``-p`` is handled inline because it is stripped from argv by
+# ``_apply_profile_override`` before argparse runs and never appears on the
+# parser.
+#
+# The authoritative copy lives on ``hermes_cli.main`` (kept in sync with the
+# options declared in ``hermes_cli/_parser.py``). We derive from it lazily so
+# a re-adding/removing a top-level value-flag in the real parser is picked up
+# here instead of silently drifting into a misparsed subcommand. The import
+# is deliberately deferred: ``hermes_cli.main`` is a heavy module and
+# ``gateway.status`` runs inside the Desktop preflight, so pulling it in at
+# import time would bloat every status call. On failure we fall back to a
+# bundled copy, which stays correct for the known stable flags.
+_FALLBACK_TOP_LEVEL_VALUE_FLAGS = frozenset(
+    {
+        "-z", "--oneshot",
+        "-m", "--model",
+        "--provider",
+        "-t", "--toolsets",
+        "-r", "--resume",
+        "-s", "--skills",
+        "--usage-file",
+        "--in",
+        "-c", "--continue",
+    }
+)
+_top_level_value_flags_cache: frozenset[str] | None = None
+
+
+def _top_level_value_flags() -> frozenset[str]:
+    """Return the top-level value-taking flags (derived, then cached).
+
+    Derives once from ``hermes_cli.main._TOP_LEVEL_VALUE_FLAGS`` — the
+    canonical list mirroring the real parser — so this module cannot drift
+    from it. Falls back to the bundled copy if that import fails or lacks the
+    attribute (keep serving the preflight / matcher regardless).
+    """
+    global _top_level_value_flags_cache
+    if _top_level_value_flags_cache is None:
+        derived = _FALLBACK_TOP_LEVEL_VALUE_FLAGS
+        try:
+            from hermes_cli.main import (  # noqa: PLC0415
+                _TOP_LEVEL_VALUE_FLAGS as _main_value_flags,
+            )
+        except Exception:
+            _main_value_flags = None
+        if isinstance(_main_value_flags, frozenset) and _main_value_flags:
+            derived = _main_value_flags
+        _top_level_value_flags_cache = derived
+    return _top_level_value_flags_cache
+
 _GATEWAY_KIND = "hermes-gateway"
 _RUNTIME_STATUS_FILE = "gateway_state.json"
 _LOCKS_DIRNAME = "gateway-locks"
@@ -441,9 +494,124 @@ def _gateway_command_subcommand(command: str | None) -> str | None:
     return None
 
 
+def _hermes_subcommand(command: str | None) -> str | None:
+    """Return the ``hermes_cli.main`` subcommand *command* dispatches, or None.
+
+    Shares the gateway matcher's tokenization (quote-aware shlex, case and
+    slash normalization, value-flag stripping) so the pausable-process
+    classification can never drift from the ``gateway run`` matcher on the
+    same argv. The dispatched subcommand is the first non-flag,
+    non-flag-value token after the entrypoint — exactly how
+    ``hermes_cli.main`` dispatches (``--model gpt5 serve`` dispatches
+    ``serve``; the flag values are skipped via the same top-level value-flag
+    set ``_first_positional_argv`` uses). A nested token
+    (``hermes_cli.main mcp serve``, a chat prompt mentioning serve) is
+    NOT the backend and returns None. Returns None for empty/unparsable
+    command lines and for invocations with no ``hermes_cli.main`` entrypoint
+    (no ``hermes_cli.main`` / ``hermes_cli/main.py`` marker and no
+    ``hermes[.exe]`` token).
+    """
+    if not command:
+        return None
+
+    try:
+        raw_tokens = shlex.split(command, posix=False)
+    except ValueError:
+        raw_tokens = command.split()
+    tokens = [t.strip("\"'").replace("\\", "/").lower() for t in raw_tokens]
+    if not tokens:
+        return None
+
+    joined = " ".join(tokens)
+    has_entry = (
+        "hermes_cli.main" in joined
+        or "hermes_cli/main.py" in joined
+        or any(t.rsplit("/", 1)[-1] in ("hermes", "hermes.exe") for t in tokens)
+    )
+    if not has_entry:
+        return None
+
+    # Drop profile selectors anywhere (same rule as the gateway matcher — the
+    # profile flag and its VALUE can legally sit on either side of the
+    # subcommand token, and a profile named "serve"/"gateway" must not shadow
+    # the real subcommand).
+    filtered: list[str] = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in ("--profile", "-p"):
+            skip_next = True
+            continue
+        if token.startswith("--profile=") or token.startswith("-p="):
+            continue
+        filtered.append(token)
+
+    # The dispatched subcommand is the first non-flag token after the
+    # entrypoint, with top-level VALUE-flag values skipped the same way
+    # ``hermes_cli.main._first_positional_argv`` does: ``--model gpt5 serve``
+    # dispatches ``serve``, so the flag VALUE (``gpt5``) must not be read as
+    # the subcommand. The value-skip only applies once the entrypoint has
+    # been seen — Python's own ``-m`` module flag (and its module argument,
+    # the entry itself) sits BEFORE the entry and must pass through intact.
+    entry_seen = False
+    i = 0
+    while i < len(filtered):
+        token = filtered[i]
+        if not entry_seen:
+            if (
+                token == "hermes_cli.main"
+                or token == "hermes_cli/main.py"
+                or token.endswith("/hermes_cli/main.py")
+                or token.rsplit("/", 1)[-1] in ("hermes", "hermes.exe")
+            ):
+                entry_seen = True
+            i += 1
+            continue
+        if token.startswith("-"):
+            # ``--flag=value`` carries its value inline — single token.
+            if "=" in token:
+                i += 1
+                continue
+            if token in _top_level_value_flags() and i + 1 < len(filtered):
+                i += 2
+                continue
+            i += 1
+            continue
+        if token in ("serve", "dashboard"):
+            return token
+        return None
+    return None
+
+
 def looks_like_gateway_command_line(command: str | None) -> bool:
     """Return True only for a real ``gateway run`` process command line."""
     return _gateway_command_subcommand(command) == "run"
+
+
+def looks_like_pausable_hermes_process(command: str | None) -> bool:
+    """Return True for a long-lived Hermes backend the updater can stop.
+
+    The Windows update preflight refuses while any process holds the venv's
+    ``.pyd`` files, but the updater itself pauses gateways
+    (``_pause_windows_gateways_for_update``) and reaps stale ``serve`` /
+    ``dashboard`` backends (``_kill_stale_dashboard_processes``), so those
+    process classes must not dead-end the handoff. This is the shared
+    "is the updater able to stop this holder" predicate used by both the
+    Desktop preflight exemption and the CLI updater's guard fallback, so the
+    two views of the same process table cannot drift apart.
+
+    Accepts ``gateway run`` chains (delegating to the strict canonical
+    matcher — ``run`` only, never ``stop``/``status``/``restart``, and never
+    a process that merely contains the word "gateway") and headless web
+    backends (``hermes_cli.main serve`` / ``dashboard``), profile-selector
+    aware. Anything else — an operator REPL, a stray script — is not the
+    updater's to stop and must keep blocking.
+    """
+    if _gateway_command_subcommand(command) == "run":
+        return True
+    return _hermes_subcommand(command) in ("serve", "dashboard")
 
 
 def looks_like_gateway_runtime_command_line(command: str | None) -> bool:
