@@ -244,19 +244,21 @@ def _get_disabled_plugins() -> set:
         return set()
 
 
-def _get_enabled_plugins() -> Optional[set]:
-    """Read the enabled-plugins allow-list from config.yaml.
+def _get_enabled_plugins() -> Optional[List[str]]:
+    """Read the ordered enabled-plugins allow-list from config.yaml.
 
-    Plugins are opt-in by default — only plugins whose name appears in
-    this set are loaded. Returns:
+    Plugins are opt-in by default — only plugins whose name appears in this
+    list are loaded. Its order is also the registration order for explicitly
+    enabled plugins, which lets composition-sensitive plugins deliberately wrap
+    one another. Returns:
 
     * ``None`` — the key is missing or malformed. Callers should treat
       this as "nothing enabled yet" (the opt-in default); the first
       ``migrate_config`` run populates the key with a grandfathered set
       of currently-installed user plugins so existing setups don't
       break on upgrade.
-    * ``set()`` — an empty list was explicitly set; nothing loads.
-    * ``set(...)`` — the concrete allow-list.
+    * ``[]`` — an empty list was explicitly set; nothing loads.
+    * ``[...]`` — the concrete ordered allow-list.
     """
     try:
         from hermes_cli.config import load_config
@@ -267,9 +269,9 @@ def _get_enabled_plugins() -> Optional[set]:
         if "enabled" not in plugins_cfg:
             return None
         enabled = plugins_cfg.get("enabled")
-        if not isinstance(enabled, list):
+        if not isinstance(enabled, list) or not all(isinstance(item, str) for item in enabled):
             return None
-        return set(enabled)
+        return enabled
     except Exception:
         return None
 
@@ -1400,7 +1402,37 @@ class PluginManager:
         winners: Dict[str, PluginManifest] = {}
         for manifest in manifests:
             winners[manifest.key or manifest.name] = manifest
-        for manifest in winners.values():
+
+        # Directory discovery is deterministic but alphabetical. Preserve the
+        # explicit config order for enabled plugins so a plugin that wraps a
+        # shared boundary can intentionally register after the plugin it
+        # decorates. Keep discovery order as the stable fallback for auto-loaded
+        # plugins and legacy bare-name entries that match more than one key.
+        ordered_manifests = list(winners.values())
+        if enabled:
+            enabled_positions = {
+                plugin_name: position
+                for position, plugin_name in enumerate(enabled)
+            }
+            discovery_positions = {
+                id(manifest): position
+                for position, manifest in enumerate(manifests)
+            }
+
+            def _manifest_load_order(manifest: PluginManifest) -> tuple[int, int]:
+                positions = [
+                    enabled_positions[name]
+                    for name in (manifest.key or manifest.name, manifest.name)
+                    if name in enabled_positions
+                ]
+                return (
+                    min(positions) if positions else len(enabled),
+                    discovery_positions[id(manifest)],
+                )
+
+            ordered_manifests.sort(key=_manifest_load_order)
+
+        for manifest in ordered_manifests:
             lookup_key = manifest.key or manifest.name
 
             # Explicit disable always wins (matches on key or on legacy
