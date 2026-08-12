@@ -934,6 +934,28 @@ class TestOpenRouterUpstreamRateLimit:
         assert result.should_fallback is True
         assert result.error_context.get("upstream_provider") == "DeepSeek"
 
+    def test_openrouter_upstream_403_classified_as_upstream_rate_limit(self):
+        """OpenRouter 403 with 'Provider returned error' → upstream_rate_limit."""
+        e = MockAPIError(
+            "Provider returned error",
+            status_code=403,
+            body={
+                "error": {
+                    "message": "Provider returned error",
+                    "code": 403,
+                    "metadata": {
+                        "provider_name": "Anthropic",
+                        "raw": '{"error":{"message":"Rate limit exceeded"}}',
+                    },
+                }
+            },
+        )
+        result = classify_api_error(e, provider="openrouter", model="anthropic/claude-3-opus")
+        assert result.reason == FailoverReason.upstream_rate_limit
+        assert result.should_rotate_credential is False
+        assert result.should_fallback is True
+        assert result.error_context.get("upstream_provider") == "Anthropic"
+
 
     def test_account_level_429_still_rotates_credential(self):
         """A real account-level 429 (no upstream wrapper) → rate_limit, rotates."""
