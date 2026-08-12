@@ -54,6 +54,10 @@ _DEMOTED_SESSION_SOURCES = ("cron",)
 # interactive matches buried under a wall of cron hits, so this is well above
 # the handful of distinct sessions a typical query returns.
 _DISCOVER_SCAN_LIMIT = 300
+# Telegram scoping filters after native DB reads so it can include lineage
+# children that have no standalone peer metadata. Page instead of trusting the
+# first global window, but cap the work to keep one tool call bounded.
+_TELEGRAM_SCOPE_MAX_SCAN_ROWS = 30_000
 
 # Raw FTS rows are only a discovery-plan input. The final response hydrates
 # its own anchored message window and bookends after lineage deduplication.
@@ -149,6 +153,79 @@ def _resolve_to_parent(db, session_id: str) -> tuple[str, bool]:
 def _resolve_lineage(db, session_id: str) -> str:
     """Convenience: return only the lineage root (ignores compression hop)."""
     return _resolve_to_parent(db, session_id)[0]
+
+
+def _normalize_scope_value(value: Any) -> Optional[str]:
+    if value is None or not str(value).strip():
+        return "current"
+    normalized = str(value).strip().lower()
+    if normalized in ("current", "all"):
+        return normalized
+    return None
+
+
+def _resolve_telegram_scope(
+    db,
+    *,
+    scope: Any,
+    current_platform: Optional[str],
+    current_session_id: Optional[str],
+    current_chat_id: Any,
+    current_thread_id: Any,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Resolve fail-closed Telegram scope; leave other platforms unchanged."""
+    scope_value = _normalize_scope_value(scope)
+    if scope_value is None:
+        return None, "scope must be 'current' or 'all'"
+    if scope_value == "all":
+        return None, None
+
+    platform = str(current_platform or "").strip().lower()
+    try:
+        current = db.get_session(current_session_id) if current_session_id else None
+    except Exception:
+        current = None
+    durable_source = str((current or {}).get("source") or "").strip().lower()
+    if platform != "telegram" and durable_source != "telegram":
+        return None, None
+    if not current_session_id or not current:
+        return None, "Telegram session scope unavailable: current session provenance is missing"
+
+    durable_chat_id = (current or {}).get("chat_id")
+    if durable_source != "telegram" or durable_chat_id in (None, ""):
+        return None, "Telegram session scope unavailable: durable chat provenance is missing"
+    if current_chat_id not in (None, "") and str(current_chat_id) != str(durable_chat_id):
+        return None, "Telegram session scope unavailable: chat provenance does not match"
+
+    durable_thread_id = (current or {}).get("thread_id")
+    if current_thread_id not in (None, "") and str(current_thread_id) != str(durable_thread_id):
+        return None, "Telegram session scope unavailable: thread provenance does not match"
+
+    return {
+        "chat_id": str(durable_chat_id),
+        "thread_id": None if durable_thread_id in (None, "") else str(durable_thread_id),
+        "lineage_root": _resolve_lineage(db, current_session_id),
+    }, None
+
+
+def _is_session_in_telegram_scope(db, session_id: str, telegram_scope: Optional[Dict[str, Any]]) -> bool:
+    if telegram_scope is None:
+        return True
+    if not session_id:
+        return False
+    if _resolve_lineage(db, session_id) == telegram_scope.get("lineage_root"):
+        return True
+    try:
+        meta = db.get_session(session_id) or {}
+    except Exception:
+        return False
+    thread_id = meta.get("thread_id")
+    normalized_thread = None if thread_id in (None, "") else str(thread_id)
+    return (
+        str(meta.get("source") or "").lower() == "telegram"
+        and str(meta.get("chat_id") or "") == telegram_scope.get("chat_id")
+        and normalized_thread == telegram_scope.get("thread_id")
+    )
 
 
 def _is_compression_ended(db, session_id: str) -> bool:
@@ -434,37 +511,54 @@ def _read_session(db, session_id: str, head: int = 20, tail: int = 10, link_prof
     return json.dumps(response, ensure_ascii=False)
 
 
-def _list_recent_sessions(db, limit: int, current_session_id: str = None, link_profile: str = None) -> str:
+def _list_recent_sessions(
+    db,
+    limit: int,
+    current_session_id: str = None,
+    link_profile: str = None,
+    telegram_scope: Optional[Dict[str, Any]] = None,
+) -> str:
     """Return metadata for the most recent sessions (no LLM calls, no FTS5)."""
     try:
-        sessions = db.list_sessions_rich(
-            limit=limit + 5,
-            exclude_sources=list(_HIDDEN_SESSION_SOURCES),
-            order_by_last_active=True,
-        )  # fetch extra so we can skip current
-
         current_root = _resolve_lineage(db, current_session_id) if current_session_id else None
-
         results = []
-        for s in sessions:
-            sid = s.get("id", "")
-            if current_root and (sid == current_root or sid == current_session_id):
-                continue
-            # Skip child / delegation sessions
-            if s.get("parent_session_id"):
-                continue
-            results.append({
-                "session_id": sid,
-                "link": _session_link(sid, link_profile),
-                "title": s.get("title") or None,
-                "source": s.get("source", ""),
-                "started_at": s.get("started_at", ""),
-                "last_active": s.get("last_active", ""),
-                "message_count": s.get("message_count", 0),
-                "preview": s.get("preview", ""),
-            })
-            if len(results) >= limit:
+        offset = 0
+        page_limit = _DISCOVER_SCAN_LIMIT if telegram_scope is not None else limit + 5
+        max_scan = _TELEGRAM_SCOPE_MAX_SCAN_ROWS if telegram_scope is not None else page_limit
+        while len(results) < limit and offset < max_scan:
+            sessions = db.list_sessions_rich(
+                limit=page_limit,
+                offset=offset,
+                source="telegram" if telegram_scope is not None else None,
+                exclude_sources=list(_HIDDEN_SESSION_SOURCES),
+                order_by_last_active=True,
+            )
+            if not sessions:
                 break
+            for s in sessions:
+                sid = s.get("id", "")
+                if current_root and (sid == current_root or sid == current_session_id):
+                    continue
+                if not _is_session_in_telegram_scope(db, sid, telegram_scope):
+                    continue
+                # Skip child / delegation sessions
+                if s.get("parent_session_id"):
+                    continue
+                results.append({
+                    "session_id": sid,
+                    "link": _session_link(sid, link_profile),
+                    "title": s.get("title") or None,
+                    "source": s.get("source", ""),
+                    "started_at": s.get("started_at", ""),
+                    "last_active": s.get("last_active", ""),
+                    "message_count": s.get("message_count", 0),
+                    "preview": s.get("preview", ""),
+                })
+                if len(results) >= limit:
+                    break
+            if len(sessions) < page_limit:
+                break
+            offset += len(sessions)
 
         return json.dumps({
             "success": True,
@@ -484,6 +578,7 @@ def _scroll(
     around_message_id: int,
     window: int = 5,
     current_session_id: str = None,
+    telegram_scope: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Scroll shape: return a window of messages centered on an anchor.
 
@@ -494,6 +589,8 @@ def _scroll(
     if not isinstance(session_id, str) or not session_id.strip():
         return tool_error("scroll requires session_id", success=False)
     session_id = session_id.strip()
+    if not _is_session_in_telegram_scope(db, session_id, telegram_scope):
+        return tool_error("session is outside the current Telegram conversation scope", success=False)
 
     try:
         around_message_id = int(around_message_id)
@@ -517,6 +614,10 @@ def _scroll(
     owning_session_id = (
         anchor_state.get("session_id") if anchor_state is not None else None
     )
+    if owning_session_id and not _is_session_in_telegram_scope(
+        db, owning_session_id, telegram_scope
+    ):
+        return tool_error("anchor is outside the current Telegram conversation scope", success=False)
 
     if current_session_id:
         anchor_session_id = owning_session_id or session_id
@@ -624,6 +725,7 @@ def _title_match_result(
     db,
     query: str,
     current_lineage_root: Optional[str],
+    telegram_scope: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return a discovery-shaped result when the query matches a session title."""
     title_query = _normalize_title_query(query)
@@ -637,6 +739,33 @@ def _title_match_result(
         return None
     if not session_id:
         return None
+    if not _is_session_in_telegram_scope(db, session_id, telegram_scope):
+        if telegram_scope is None:
+            return None
+        session_id = None
+        offset = 0
+        while offset < _TELEGRAM_SCOPE_MAX_SCAN_ROWS:
+            sessions = db.list_sessions_rich(
+                source="telegram",
+                limit=_DISCOVER_SCAN_LIMIT,
+                offset=offset,
+                order_by_last_active=True,
+            )
+            if not sessions:
+                break
+            for candidate in sessions:
+                candidate_id = candidate.get("id", "")
+                if (
+                    _normalize_title_query(str(candidate.get("title") or "")) == title_query
+                    and _is_session_in_telegram_scope(db, candidate_id, telegram_scope)
+                ):
+                    session_id = candidate_id
+                    break
+            if session_id or len(sessions) < _DISCOVER_SCAN_LIMIT:
+                break
+            offset += len(sessions)
+        if not session_id:
+            return None
 
     lineage_root = _resolve_lineage(db, session_id)
     if current_lineage_root and lineage_root == current_lineage_root:
@@ -695,24 +824,56 @@ def _discover(
     sort: Optional[str],
     current_session_id: str = None,
     link_profile: str = None,
+    telegram_scope: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Discovery shape: FTS5 + anchored window + bookends per hit. Single call."""
     role_list = role_filter if role_filter else ["user", "assistant"]
     current_lineage_root = _resolve_lineage(db, current_session_id) if current_session_id else None
-    title_result = _title_match_result(db, query, current_lineage_root)
+    title_result = _title_match_result(
+        db, query, current_lineage_root, telegram_scope=telegram_scope
+    )
 
     try:
-        raw_results = db.search_messages(
-            query=query,
-            role_filter=role_list,
-            exclude_sources=list(_HIDDEN_SESSION_SOURCES),
-            limit=_DISCOVER_SCAN_LIMIT,  # widen so dedup-by-lineage can find
-            # distinct sessions AND so interactive matches buried under a wall
-            # of cron rows are still in hand for the demotion pass below.
-            offset=0,
-            sort=sort,
-            fields=_DISCOVER_SEARCH_FIELDS,
-        )
+        if telegram_scope is None:
+            raw_results = db.search_messages(
+                query=query,
+                role_filter=role_list,
+                exclude_sources=list(_HIDDEN_SESSION_SOURCES),
+                limit=_DISCOVER_SCAN_LIMIT,
+                offset=0,
+                sort=sort,
+                fields=_DISCOVER_SEARCH_FIELDS,
+            )
+        else:
+            raw_results = []
+            offset = 0
+            while (
+                len(raw_results) < _DISCOVER_SCAN_LIMIT
+                and offset < _TELEGRAM_SCOPE_MAX_SCAN_ROWS
+            ):
+                page = db.search_messages(
+                    query=query,
+                    source_filter=["telegram"],
+                    role_filter=role_list,
+                    exclude_sources=list(_HIDDEN_SESSION_SOURCES),
+                    limit=_DISCOVER_SCAN_LIMIT,
+                    offset=offset,
+                    sort=sort,
+                    fields=_DISCOVER_SEARCH_FIELDS,
+                )
+                if not page:
+                    break
+                raw_results.extend(
+                    row
+                    for row in page
+                    if _is_session_in_telegram_scope(
+                        db, row.get("session_id", ""), telegram_scope
+                    )
+                )
+                if len(page) < _DISCOVER_SCAN_LIMIT:
+                    break
+                offset += len(page)
+            raw_results = raw_results[:_DISCOVER_SCAN_LIMIT]
     except Exception as e:
         logging.error("FTS5 search failed: %s", e, exc_info=True)
         return tool_error(f"Search failed: {e}", success=False)
@@ -751,6 +912,8 @@ def _discover(
         if len(seen_sessions) >= limit:
             break
         raw_sid = r["session_id"]
+        if not _is_session_in_telegram_scope(db, raw_sid, telegram_scope):
+            continue
         resolved_sid, _ = _resolve_to_parent(db, raw_sid)
         # Skip the current session lineage — UNLESS the content has been
         # compression-summarised out of the live context (memory black hole
@@ -859,6 +1022,11 @@ def session_search(
     sort: str = None,
     # Cross-profile (any shape)
     profile: str = None,
+    # Conversation scope (Telegram defaults to current chat/thread)
+    scope: str = None,
+    current_platform: str = None,
+    current_chat_id: Any = None,
+    current_thread_id: Any = None,
 ) -> str:
     """Single-shape tool. Mode inferred from which args are set.
 
@@ -892,6 +1060,22 @@ def session_search(
             if emb_profile and (profile is None or not str(profile).strip()):
                 profile = emb_profile
 
+    telegram_scope, scope_error = _resolve_telegram_scope(
+        db,
+        scope=scope,
+        current_platform=current_platform,
+        current_session_id=current_session_id,
+        current_chat_id=current_chat_id,
+        current_thread_id=current_thread_id,
+    )
+    if scope_error:
+        return tool_error(scope_error, success=False)
+    if telegram_scope is not None and profile is not None and str(profile).strip():
+        return tool_error(
+            "cross-profile session access requires explicit scope='all' from Telegram",
+            success=False,
+        )
+
     # Cross-profile read: swap in the named profile's DB (read-only) for every
     # shape below. The current-session-lineage guards no longer apply across
     # profiles, but they key off ids that won't collide, so they stay inert.
@@ -912,11 +1096,17 @@ def session_search(
             around_message_id=around_message_id,
             window=window,
             current_session_id=current_session_id,
+            telegram_scope=telegram_scope,
         )
 
     # Read shape: a session_id with no anchor → dump the whole session.
     if isinstance(session_id, str) and session_id.strip():
         sid = session_id.strip()
+        if not _is_session_in_telegram_scope(db, sid, telegram_scope):
+            return tool_error(
+                "session is outside the current Telegram conversation scope",
+                success=False,
+            )
         result = _read_session(db, sid, link_profile=profile)
         if json.loads(result).get("success"):
             return result
@@ -945,7 +1135,13 @@ def session_search(
 
     # Browse shape: no query → recent sessions.
     if not query or not isinstance(query, str) or not query.strip():
-        return _list_recent_sessions(db, limit, current_session_id, link_profile=profile)
+        return _list_recent_sessions(
+            db,
+            limit,
+            current_session_id,
+            link_profile=profile,
+            telegram_scope=telegram_scope,
+        )
 
     # Parse role_filter
     role_list: Optional[List[str]] = None
@@ -967,6 +1163,7 @@ def session_search(
         sort=sort_norm,
         current_session_id=current_session_id,
         link_profile=profile,
+        telegram_scope=telegram_scope,
     )
 
 
@@ -984,7 +1181,9 @@ SESSION_SEARCH_SCHEMA = {
     "description": (
         "Search past sessions stored in the local session DB, or scroll inside one. "
         "FTS5-backed retrieval over the SQLite message store. No LLM calls — every "
-        "shape returns actual messages from the DB.\n\n"
+        "shape returns actual messages from the DB. Telegram calls default to the "
+        "current chat/topic and its session lineage; pass `scope=all` explicitly for "
+        "global history.\n\n"
         "SOURCE-FIRST LIMIT\n\n"
         "  This tool searches Hermes conversation history only. It is not evidence "
         "about the current contents of external sources. If the user provided a "
@@ -1122,6 +1321,16 @@ SESSION_SEARCH_SCHEMA = {
                     "behaviour) or 'tool' to search tool output only."
                 ),
             },
+            "scope": {
+                "type": "string",
+                "enum": ["current", "all"],
+                "description": (
+                    "Optional. Telegram defaults to 'current': only the current "
+                    "chat/topic and its parent-child session lineage are visible. "
+                    "Use 'all' explicitly for global history. Non-Telegram calls "
+                    "retain their existing global behavior."
+                ),
+            },
             "profile": {
                 "type": "string",
                 "description": (
@@ -1153,8 +1362,12 @@ registry.register(
         window=args.get("window", 5),
         sort=args.get("sort"),
         profile=args.get("profile"),
+        scope=args.get("scope"),
         db=kw.get("db"),
         current_session_id=kw.get("current_session_id"),
+        current_platform=kw.get("current_platform"),
+        current_chat_id=kw.get("current_chat_id"),
+        current_thread_id=kw.get("current_thread_id"),
     ),
     check_fn=check_session_search_requirements,
     emoji="🔍",
