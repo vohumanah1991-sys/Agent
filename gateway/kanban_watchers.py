@@ -25,6 +25,18 @@ from agent.i18n import t
 logger = logging.getLogger("gateway.run")
 
 
+def _board_automation_enabled(board_meta: dict) -> bool:
+    """Whether gateway kanban automation may act on a board.
+
+    Boards opt out per-board with ``dispatch_enabled: false`` in
+    ``board.json``. The board remains fully usable from the CLI and
+    dashboard; only the gateway's background watchers (dispatch,
+    auto-decompose, notifier, stuck-warn, escalation) skip it. Absent
+    key == enabled, so every pre-existing board.json stays enabled.
+    """
+    return bool(board_meta.get("dispatch_enabled", True))
+
+
 def _resolve_auto_decompose_settings(
     load_config: Callable[[], Any],
 ) -> "tuple[bool, int]":
@@ -262,6 +274,12 @@ class GatewayKanbanWatchersMixin:
                         boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
                     seen_db_paths: set[str] = set()
                     for board_meta in boards:
+                        if not _board_automation_enabled(board_meta):
+                            logger.debug(
+                                "kanban notifier: board %s has dispatch_enabled=false; skipping",
+                                board_meta.get("slug"),
+                            )
+                            continue
                         slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
                         db_path = board_meta.get("db_path")
                         try:
@@ -1522,6 +1540,8 @@ class GatewayKanbanWatchersMixin:
                 boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
             out: list[tuple[str, "Optional[object]"]] = []
             for b in boards:
+                if not _board_automation_enabled(b):
+                    continue
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
                 out.append(
                     (
@@ -1555,6 +1575,8 @@ class GatewayKanbanWatchersMixin:
             except Exception:
                 boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
             for b in boards:
+                if not _board_automation_enabled(b):
+                    continue
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
                 conn = None
                 try:
@@ -1611,6 +1633,8 @@ class GatewayKanbanWatchersMixin:
             attempted = 0
             successes = 0
             for b in boards:
+                if not _board_automation_enabled(b):
+                    continue
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
                 if attempted >= auto_decompose_per_tick:
                     break

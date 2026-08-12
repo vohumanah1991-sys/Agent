@@ -710,6 +710,12 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
         "project_id": None,
         "created_at": None,
         "archived": False,
+        # Per-board opt-out from the gateway's kanban background automation
+        # (dispatch, auto-decompose, notifier, stuck-warn, escalation). The
+        # board stays fully usable from the CLI and dashboard; only the
+        # gateway watchers skip it. Absent key == enabled (backward
+        # compatible with every board.json written before this field).
+        "dispatch_enabled": True,
     }
     try:
         p = board_metadata_path(slug)
@@ -736,6 +742,7 @@ def write_board_metadata(
     archived: Optional[bool] = None,
     default_workdir: Optional[str] = None,
     project_id: Optional[str] = None,
+    dispatch_enabled: Optional[bool] = None,
 ) -> dict:
     """Create / update ``board.json`` for ``board``.
 
@@ -766,6 +773,8 @@ def write_board_metadata(
         meta["default_workdir"] = str(default_workdir) if default_workdir else None
     if project_id is not None:
         meta["project_id"] = str(project_id) if project_id else None
+    if dispatch_enabled is not None:
+        meta["dispatch_enabled"] = bool(dispatch_enabled)
     if not meta.get("created_at"):
         meta["created_at"] = int(time.time())
     path = board_metadata_path(slug)
