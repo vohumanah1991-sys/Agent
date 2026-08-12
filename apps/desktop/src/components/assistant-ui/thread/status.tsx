@@ -15,7 +15,7 @@ import { cn } from '@/lib/utils'
 import { $backgroundResume } from '@/store/background-delegation'
 import { sessionCompacting } from '@/store/compaction'
 import { sessionAwaitingInput } from '@/store/prompts'
-import { $turnStartedAt } from '@/store/session'
+import { $turnOrigin, $turnStartedAt } from '@/store/session'
 import { type DraftingTool, sessionDraftingTool } from '@/store/tool-drafting'
 
 // A status line is scaffolding like any other — "Editing" while the model
@@ -128,9 +128,20 @@ export const ResponseLoadingIndicator: FC = () => {
   const { compacting, drafting, turnTimerKey } = useThreadSessionStatus()
   const elapsed = useElapsedSeconds(true, turnTimerKey)
   const hint = useStatusHint(compacting, drafting)
+  // A background (notification/completion) turn reads differently from a
+  // reply to the user typing just now — say whose work the spinner covers.
+  const turnOrigin = useStore($turnOrigin)
 
   return (
-    <StatusRow data-slot="aui_response-loading" label={hint || t.assistant.thread.loadingResponse}>
+    <StatusRow
+      data-slot="aui_response-loading"
+      label={
+        hint ||
+        (turnOrigin === 'notification'
+          ? t.assistant.thread.processingBackgroundResult
+          : t.assistant.thread.loadingResponse)
+      }
+    >
       <StatusPulse
         aria-hidden="true"
         className="dither inline-block size-3 rounded-[2px] text-midground/80"
@@ -186,6 +197,8 @@ const STREAM_STALL_S = 2
 // so that per-token updates re-render only this leaf, not the whole
 // AssistantMessage subtree.
 export const StreamStallIndicator: FC = () => {
+  const { t } = useI18n()
+  const turnOrigin = useStore($turnOrigin)
   const activity = useAuiState(s => {
     let textLength = 0
 
@@ -240,7 +253,15 @@ export const StreamStallIndicator: FC = () => {
   }
 
   return (
-    <StatusRow data-slot="aui_stream-stall" label={hint || 'Hermes is thinking'}>
+    <StatusRow
+      data-slot="aui_stream-stall"
+      label={
+        hint ||
+        (turnOrigin === 'notification'
+          ? t.assistant.thread.processingBackgroundResult
+          : 'Hermes is thinking')
+      }
+    >
       <StatusPulse
         aria-hidden="true"
         className="dither inline-block size-3 rounded-[2px] text-midground/80"
