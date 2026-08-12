@@ -62,6 +62,15 @@
     "postcss": "8.5.23",
     "tar": "7.5.22"
   },
+  "allowScripts": {
+    "agent-browser@0.26.0": true,
+    "electron@40.10.2": true,
+    "electron-winstaller@5.4.0": true,
+    "esbuild@0.28.1": true,
+    "fsevents@2.3.3": true,
+    "node-pty@1.1.0": true,
+    "unicode-animations@1.0.3": true
+  },
   "engines": {
     "node": ">=22.22.0",
     "npm": "<11.10.0 || >=11.17.0"
