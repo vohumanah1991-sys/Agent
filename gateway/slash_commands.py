@@ -2052,6 +2052,18 @@ class GatewaySlashCommandsMixin:
                             if mi.max_output:
                                 lines.append(t("gateway.model.max_output_label", tokens=f"{mi.max_output:,}"))
                             lines.append(t("gateway.model.capabilities_label", capabilities=mi.format_capabilities()))
+                        # Show the effective reasoning effort (session /reasoning
+                        # override > per-model override > global) for the new model.
+                        _reasoning_rc = self._resolve_session_reasoning_config(
+                            session_key=_session_key,
+                            model=result.new_model,
+                        )
+                        if _reasoning_rc is not None:
+                            if _reasoning_rc.get("enabled") is False:
+                                _effort_display = "off"
+                            else:
+                                _effort_display = _reasoning_rc.get("effort") or "medium"
+                            lines.append(t("gateway.model.reasoning_label", effort=_effort_display))
                         if result.warning_message:
                             lines.append(t("gateway.model.warning_prefix", warning=result.warning_message))
                         if persist_global:
@@ -2378,6 +2390,19 @@ class GatewaySlashCommandsMixin:
                 if mi.max_output:
                     lines.append(t("gateway.model.max_output_label", tokens=f"{mi.max_output:,}"))
                 lines.append(t("gateway.model.capabilities_label", capabilities=mi.format_capabilities()))
+
+            # Show the effective reasoning effort (session /reasoning override
+            # > per-model override > global) for the new model.
+            _reasoning_rc = self._resolve_session_reasoning_config(
+                session_key=session_key,
+                model=result.new_model,
+            )
+            if _reasoning_rc is not None:
+                if _reasoning_rc.get("enabled") is False:
+                    _effort_display = "off"
+                else:
+                    _effort_display = _reasoning_rc.get("effort") or "medium"
+                lines.append(t("gateway.model.reasoning_label", effort=_effort_display))
 
             # Cache notice
             cache_enabled = (

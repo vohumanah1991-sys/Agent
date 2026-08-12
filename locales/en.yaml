@@ -50,6 +50,7 @@ gateway:
     max_output_label:       "Max output: {tokens} tokens"
     cost_label:             "Cost: {cost}"
     capabilities_label:     "Capabilities: {capabilities}"
+    reasoning_label:        "Reasoning effort: {effort}"
     prompt_caching_enabled: "Prompt caching: enabled"
     warning_prefix:         "Warning: {warning}"
     saved_global:           "Saved to config.yaml (`--global`)"
